@@ -18,6 +18,8 @@ jobs:
           shellcheck -S warning sb.sh tests/*.sh || true
       - name: 静态检查
         run: bash tests/lint.sh
+      - name: Hy2 端口跳跃与混淆单元测试
+        run: bash tests/test_hy2_hop_obfs.sh
       - name: Python 编译
         run: python3 -m py_compile subsrv.py
 
@@ -115,3 +117,11 @@ jobs:
           else
             echo "正确: 未放行端口 32699 仍被拦"
           fi
+      - name: 断言 5 - Hy2 端口跳跃 NAT 表与 Salamander 混淆生效
+        run: |
+          nft list table inet sb_hy2_hop
+          nft list table inet sb_hy2_hop | grep -q "redirect to :32601"
+          jq -e '.inbounds[] | select(.type=="hysteria2") | .obfs.type=="salamander"' /etc/sing-box/config.json
+          f=$(ls /etc/sing-box/sub/*/singbox.json)
+          /etc/sing-box/sing-box check -c "$f"
+          jq -e '.outbounds[] | select(.tag=="proxy-hy2") | (.server_ports|length)>0 and .obfs.type=="salamander" and (has("server_port")|not)' "$f"

@@ -15,7 +15,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/500wango/singbox-onekey/main/s
 | 能力 | 说明 |
 | --- | --- |
 | VLESS-Reality | XTLS-Vision，无需域名与证书，抗主动探测 |
-| Hysteria2 | QUIC / UDP，弱网与跨境高丢包场景吞吐更好 |
+| Hysteria2 | QUIC / UDP，弱网与跨境高丢包场景吞吐更好，内置 Salamander 混淆 + UDP 端口跳跃（抗运营商 UDP QoS） |
 | TUIC v5 | QUIC，BBR 拥塞控制 |
 | AnyTLS | 复用式 TLS 代理，流量特征接近普通 HTTPS |
 | Shadowsocks-2022 | 2022-blake3-aes-128-gcm |
@@ -66,6 +66,10 @@ sb -h               # 帮助
 | `SUB_PORT` | `PORT+6` | 订阅服务端口 |
 | `DISABLE_SUB` | `0` | 设为 `1` 不安装订阅服务 |
 | `OPEN_PORTS` | `auto` | `auto`=自动放行本机所有会拦入站的防火墙；`1`=连没有 drop 策略的也建显式白名单；`0`=完全跳过 |
+| `HY2_OBFS` | `1` | Hysteria2 Salamander 混淆开关（`1` 开启 / `0` 关闭），隐藏 QUIC 特征，降低运营商 UDP QoS 识别 |
+| `HY2_OBFS_PASSWORD` | 随机 | 自定义 Hysteria2 Salamander 混淆密码 |
+| `HY2_HOP` | `auto` | Hysteria2 UDP 端口跳跃范围：`auto`=自动选不冲突的 5000 端口段；`20000-25000`=自定义范围；`0`=关闭 |
+| `HY2_HOP_INTERVAL` | `30` | Hysteria2 端口跳跃切换间隔（秒，最小 `5`） |
 | `CFIP` / `CFPORT` | `cdns.doon.eu.org` / `443` | Argo 节点优选域名与端口 |
 | `SB_VERSION` | `latest` | 固定内核版本，如 `1.14.4` |
 
@@ -74,6 +78,12 @@ sb -h               # 帮助
 ```bash
 # 指定端口段（防火墙有 ufw/firewalld 会自动放行）
 PORT=22000 bash <(curl -Ls .../sb.sh)
+
+# 自定义 Hysteria2 端口跳跃段与间隔（默认已自动开启跳跃 + Salamander 混淆）
+PORT=22000 HY2_HOP=30000-40000 HY2_HOP_INTERVAL=20 bash <(curl -Ls .../sb.sh)
+
+# 关闭 Hysteria2 端口跳跃与混淆
+PORT=22000 HY2_HOP=0 HY2_OBFS=0 bash <(curl -Ls .../sb.sh)
 
 # 没有任何防火墙管理工具时，也强制直插 iptables/nft 放行
 PORT=22000 OPEN_PORTS=1 bash <(curl -Ls .../sb.sh)
@@ -93,7 +103,8 @@ ENABLE_ARGO=1 ARGO_DOMAIN=node.example.com ARGO_AUTH=<token> PORT=22000 bash <(c
 - **端口独占检查**。脚本维护已占用端口表，新增协议不会抢走预留端口。
 - **重装幂等**。不带 `PORT` 重装时沿用原端口块、订阅端口、订阅 token 与已启用协议列表，客户端订阅不会失效。
 - **不做系统级破坏**。不修改任何防火墙的默认策略，不改 hosts，不装 nginx。只追加 ACCEPT 放行规则，不加任何拒绝规则、不删任何现有规则。
-- **放行覆盖四层防火墙**。ufw / firewalld / nftables 独立表 / iptables。尤其 nftables 的独立 `inet` 表（如第三方项目自建的 policy drop 表）用 `iptables -L` 完全看不到，是最容易被忽略的一层，脚本会解析 `nft -j list ruleset` 找出所有 `hook input + policy drop` 的链并插入规则，写完后回读验证，失败会明确报错而不是假报成功。
+- **放行覆盖四层防火墙**。ufw / firewalld / nftables 独立表 / iptables，均支持单端口与 UDP 端口段。尤其 nftables 的独立 `inet` 表（如第三方项目自建的 policy drop 表）用 `iptables -L` 完全看不到，是最容易被忽略的一层，脚本会解析 `nft -j list ruleset` 找出所有 `hook input + policy drop` 的链并插入规则，写完后回读验证，失败会明确报错而不是假报成功。
+- **Hysteria2 端口跳跃与混淆开箱即用**。默认启用 Salamander 混淆（避免 QUIC 特征被 DPI/QoS 识别）和 UDP 端口跳跃（优先写入独立 `nftables` 表 `inet sb_hy2_hop`，兼容回退到 `iptables`/`ip6tables` 独立链 `SB_HY2_HOP`，不污染系统已有规则；systemd `ExecStartPre` / OpenRC `start_pre` 保证重启后自动恢复；在无 `CAP_NET_ADMIN` 的容器里自动回退为单端口模式）。v2ray URI（`obfs` + `mport`）、Clash/Mihomo（`ports` + `hop-interval` + `obfs`）、sing-box（`server_ports` + `hop_interval` + `obfs`）三端订阅同步输出，可在 `sb` 菜单第 12 项随时开关与调整。
 - **装完会自检端口**。光看进程在跑不代表外部能连，所以安装结束会逐端口检查监听/本机连通，并提示如何从外部验证。
 
 ## 反向代理 / 已有 nginx

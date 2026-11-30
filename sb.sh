@@ -29,6 +29,8 @@ DEFAULT_SNI="${DEFAULT_SNI:-www.iij.ad.jp}"
 #   PORT=起始端口(连续占用 8 个) SNI=Reality伪装域名 UUID=指定UUID
 #   ENABLE_ARGO=1 ARGO_DOMAIN=xx ARGO_AUTH=token|json
 #   SUB_PORT=订阅端口 DISABLE_SUB=1 不装订阅 OPEN_PORTS=1 自动放行防火墙
+#   HY2_OBFS=1|0 (默认1, Salamander混淆) HY2_OBFS_PASSWORD=自定义混淆密码
+#   HY2_HOP=auto|0|起始-结束 (默认auto, Hy2 UDP端口跳跃) HY2_HOP_INTERVAL=30
 #   CFIP/CFPORT=Argo 优选域名/端口   SB_VERSION=1.14.4 固定内核版本
 
 # ------------------------------ 输出函数 ------------------------------
@@ -203,6 +205,13 @@ port_reserved() {
             .vmess.port, .sub.port ]
         | map(select(. != null and . != 0)) | join(" ")' "$META" 2>/dev/null)
     case " $used " in *" $p "*) return 0 ;; esac
+    # 避免新协议端口落入已启用的 Hy2 端口跳跃范围内
+    local hs he
+    hs=$(jq -r 'if ((.enabled//[])|index("hy2"))!=null then (.hy2.hop_start//0) else 0 end' "$META" 2>/dev/null)
+    he=$(jq -r 'if ((.enabled//[])|index("hy2"))!=null then (.hy2.hop_end//0) else 0 end' "$META" 2>/dev/null)
+    if [[ "$hs" =~ ^[0-9]+$ ]] && [[ "$he" =~ ^[0-9]+$ ]] && (( hs > 0 && he > hs && p >= hs && p <= he )); then
+        return 0
+    fi
     return 1
 }
 
@@ -243,18 +252,24 @@ open_firewall() { # open_firewall 20338/tcp 20339/udp ...
         return 0
     fi
 
-    local r p pr touched=0
+    local r p pr p_colon p_dash touched=0
 
     # ---------- 1. ufw ----------
     if need ufw && ufw status 2>/dev/null | grep -qi active; then
-        for r in "$@"; do p=${r%/*}; pr=${r#*/}; ufw allow in "${p}/${pr}" >/dev/null 2>&1; done
+        for r in "$@"; do
+            p=${r%/*}; pr=${r#*/}; p_colon=${p//-/:}
+            ufw allow in "${p_colon}/${pr}" >/dev/null 2>&1
+        done
         ok "ufw 已放行: $*"
         touched=1
     fi
 
     # ---------- 2. firewalld ----------
     if need firewall-cmd && systemctl is-active firewalld >/dev/null 2>&1; then
-        for r in "$@"; do p=${r%/*}; pr=${r#*/}; firewall-cmd --permanent --add-port="${p}/${pr}" >/dev/null 2>&1; done
+        for r in "$@"; do
+            p=${r%/*}; pr=${r#*/}; p_dash=${p//:/-}
+            firewall-cmd --permanent --add-port="${p_dash}/${pr}" >/dev/null 2>&1
+        done
         firewall-cmd --reload >/dev/null 2>&1
         ok "firewalld 已放行: $*"
         touched=1
@@ -277,12 +292,12 @@ open_firewall() { # open_firewall 20338/tcp 20339/udp ...
             [ -n "$fam" ] && [ -n "$tbl" ] && [ -n "$chn" ] || continue
             added=0
             for r in "$@"; do
-                p=${r%/*}; pr=${r#*/}
+                p=${r%/*}; pr=${r#*/}; p_dash=${p//:/-}
                 # insert 默认加到链首, 保证先于 drop 命中
-                if nft insert rule "$fam" "$tbl" "$chn" "$pr" dport "$p" counter accept 2>/tmp/nft_err; then
+                if nft insert rule "$fam" "$tbl" "$chn" "$pr" dport "$p_dash" counter accept 2>/tmp/nft_err; then
                     added=$((added+1))
                 else
-                    err "nft 放行失败 ($fam $tbl $chn $pr $p): $(tr -d '\n' </tmp/nft_err)"
+                    err "nft 放行失败 ($fam $tbl $chn $pr $p_dash): $(tr -d '\n' </tmp/nft_err)"
                 fi
             done
             if [ "$added" -gt 0 ]; then
@@ -298,8 +313,8 @@ open_firewall() { # open_firewall 20338/tcp 20339/udp ...
         warn "nft 规则是内存态, 重启后失效。持久化: nft list ruleset > /etc/nftables.conf && systemctl enable nftables"
     elif [ "$mode" = "1" ] && need nft && nft list chain inet filter input >/dev/null 2>&1; then
         for r in "$@"; do
-            p=${r%/*}; pr=${r#*/}
-            nft insert rule inet filter input "$pr" dport "$p" counter accept 2>/dev/null
+            p=${r%/*}; pr=${r#*/}; p_dash=${p//:/-}
+            nft insert rule inet filter input "$pr" dport "$p_dash" counter accept 2>/dev/null
         done
         ok "nftables(inet filter) 已放行: $*"
         touched=1
@@ -311,18 +326,18 @@ open_firewall() { # open_firewall 20338/tcp 20339/udp ...
         pol=$(iptables -S INPUT 2>/dev/null | awk '/^-P INPUT/ {print $3; exit}')
         if [ "$pol" = "DROP" ]; then
             for r in "$@"; do
-                p=${r%/*}; pr=${r#*/}
-                iptables -C INPUT -p "$pr" --dport "$p" -j ACCEPT 2>/dev/null || \
-                    iptables -I INPUT 1 -p "$pr" --dport "$p" -j ACCEPT 2>/dev/null
+                p=${r%/*}; pr=${r#*/}; p_colon=${p//-/:}
+                iptables -C INPUT -p "$pr" --dport "$p_colon" -j ACCEPT 2>/dev/null || \
+                    iptables -I INPUT 1 -p "$pr" --dport "$p_colon" -j ACCEPT 2>/dev/null
             done
             ok "iptables(INPUT policy drop) 已放行: $*"
             warn "iptables 规则重启后可能失效, 持久化: netfilter-persistent save 或 iptables-save > /etc/iptables/rules.v4"
             touched=1
         elif [ "$mode" = "1" ]; then
             for r in "$@"; do
-                p=${r%/*}; pr=${r#*/}
-                iptables -C INPUT -p "$pr" --dport "$p" -j ACCEPT 2>/dev/null || \
-                    iptables -I INPUT 2 -p "$pr" --dport "$p" -j ACCEPT 2>/dev/null
+                p=${r%/*}; pr=${r#*/}; p_colon=${p//-/:}
+                iptables -C INPUT -p "$pr" --dport "$p_colon" -j ACCEPT 2>/dev/null || \
+                    iptables -I INPUT 2 -p "$pr" --dport "$p_colon" -j ACCEPT 2>/dev/null
             done
             ok "iptables 已放行: $*"
             touched=1
@@ -333,6 +348,180 @@ open_firewall() { # open_firewall 20338/tcp 20339/udp ...
     # 云厂商安全组是另一层, 脚本改不了, 必须提醒
     printf '  %s注意%s: 云厂商安全组(AWS/阿里云/腾讯云/Contabo 等)需在控制台单独放行, 脚本无法修改。\n' "$C_Y" "$C_N"
     return 0
+}
+
+# ------------------------------ Hy2 端口跳跃 ------------------------------
+# 通过内核 NAT 将 UDP 端口段重定向到 Hysteria2 主监听端口, 避免单端口长期 UDP 被限速/QoS
+# 优先使用独立 nftables 表 (inet sb_hy2_hop / ip sb_hy2_hop), 兼容回退到 iptables/ip6tables 独立链 (SB_HY2_HOP)
+parse_hop_range() { # parse_hop_range "20000-25000" -> "20000 25000"
+    local spec=${1//:/-} s e
+    [[ "$spec" =~ ^([0-9]+)-([0-9]+)$ ]] || return 1
+    s=${BASH_REMATCH[1]}; e=${BASH_REMATCH[2]}
+    (( s >= 1024 && e <= 65535 && s < e )) || return 1
+    printf '%s %s' "$s" "$e"
+}
+
+udp_range_listening() { # 检查 [s,e] 内是否有外部 UDP 监听端口 (排除 ignore_port)
+    local s=$1 e=$2 ignore=${3:-0} lp
+    need ss || return 1
+    while IFS= read -r lp; do
+        [[ "$lp" =~ ^[0-9]+$ ]] || continue
+        [ "$lp" = "$ignore" ] && continue
+        if (( lp >= s && lp <= e )); then
+            printf '%s' "$lp"
+            return 0
+        fi
+    done < <(ss -Hlun 2>/dev/null | awk '{print $4}' | sed -n 's/.*[:.]\([0-9][0-9]*\)$/\1/p' | sort -un)
+    return 1
+}
+
+pick_hop_range() { # pick_hop_range <base_port> -> "start end"
+    local base=${1:-30000} cand s e
+    for cand in \
+        20000-25000 30000-35000 40000-45000 50000-55000 \
+        25000-30000 35000-40000 45000-50000 \
+        21000-22000 31000-32000 41000-42000 51000-52000
+    do
+        s=${cand%-*}; e=${cand#*-}
+        # 不与本脚本 8 端口块重叠 (避免劫持 TUIC UDP 端口)
+        (( e >= base && s <= base + 7 )) && continue
+        udp_range_listening "$s" "$e" >/dev/null && continue
+        printf '%s %s' "$s" "$e"
+        return 0
+    done
+    # 兜底: 避开 base 所在区间选 1000 端口段
+    if (( base < 40000 )); then printf '45000 46000'; else printf '20000 21000'; fi
+}
+
+validate_hop_range() { # validate_hop_range <start> <end> <tuic_port> <hy2_port>
+    local s=$1 e=$2 tp=${3:-0} hp=${4:-0} clash
+    (( s >= 1024 && e <= 65535 && s < e )) || { err "端口跳跃范围不合法 (需在 1024-65535 且起始 < 结束)"; return 1; }
+    if [ "${tp:-0}" -gt 0 ] && (( s <= tp && tp <= e )); then
+        err "跳跃范围 ${s}-${e} 包含 TUIC 端口 ${tp}/udp, 会劫持 TUIC 流量, 请避开该端口"
+        return 1
+    fi
+    clash=$(udp_range_listening "$s" "$e" "$hp" || true)
+    [ -n "$clash" ] && warn "跳跃范围 ${s}-${e} 内检测到已有 UDP 监听端口 ${clash}, 请确认不冲突"
+    return 0
+}
+
+clear_hy2_hop() {
+    if need nft; then
+        nft delete table inet sb_hy2_hop >/dev/null 2>&1 || true
+        nft delete table ip sb_hy2_hop >/dev/null 2>&1 || true
+    fi
+    local cmd
+    for cmd in iptables ip6tables; do
+        need "$cmd" || continue
+        while "$cmd" -t nat -D PREROUTING -j SB_HY2_HOP >/dev/null 2>&1; do :; done
+        while "$cmd" -t nat -D OUTPUT -d 127.0.0.1/32 -j SB_HY2_HOP >/dev/null 2>&1; do :; done
+        while "$cmd" -t nat -D OUTPUT -d ::1/128 -j SB_HY2_HOP >/dev/null 2>&1; do :; done
+        while "$cmd" -t nat -D OUTPUT -j SB_HY2_HOP >/dev/null 2>&1; do :; done
+        "$cmd" -t nat -F SB_HY2_HOP >/dev/null 2>&1 || true
+        "$cmd" -t nat -X SB_HY2_HOP >/dev/null 2>&1 || true
+    done
+    return 0
+}
+
+apply_hy2_hop() { # apply_hy2_hop <start> <end> <target_port>
+    local s=$1 e=$2 hp=$3
+    HOP_BACKEND=""
+    [[ "$s" =~ ^[0-9]+$ ]] && [[ "$e" =~ ^[0-9]+$ ]] && [[ "$hp" =~ ^[0-9]+$ ]] || return 1
+    (( s >= 1024 && e <= 65535 && s < e && hp > 0 )) || return 1
+    clear_hy2_hop
+
+    # 1) 优先使用 nftables 独立表 (双栈 inet -> 回退 IPv4 ip)
+    if need nft && nft list ruleset >/dev/null 2>&1; then
+        if nft -f - >/dev/null 2>&1 <<EOF
+table inet sb_hy2_hop {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        udp dport ${s}-${e} counter redirect to :${hp}
+    }
+    chain output {
+        type nat hook output priority -100; policy accept;
+        ip daddr 127.0.0.1 udp dport ${s}-${e} counter redirect to :${hp}
+        ip6 daddr ::1 udp dport ${s}-${e} counter redirect to :${hp}
+    }
+}
+EOF
+        then
+            if nft list table inet sb_hy2_hop 2>/dev/null | grep -q "redirect to :${hp}"; then
+                HOP_BACKEND="nftables(inet)"
+                return 0
+            fi
+            nft delete table inet sb_hy2_hop >/dev/null 2>&1 || true
+        fi
+
+        if nft -f - >/dev/null 2>&1 <<EOF
+table ip sb_hy2_hop {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        udp dport ${s}-${e} counter redirect to :${hp}
+    }
+    chain output {
+        type nat hook output priority -100; policy accept;
+        ip daddr 127.0.0.1 udp dport ${s}-${e} counter redirect to :${hp}
+    }
+}
+EOF
+        then
+            if nft list table ip sb_hy2_hop 2>/dev/null | grep -q "redirect to :${hp}"; then
+                HOP_BACKEND="nftables(ip)"
+                return 0
+            fi
+            nft delete table ip sb_hy2_hop >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # 2) 回退 iptables / ip6tables 独立链
+    if need iptables && iptables -t nat -L >/dev/null 2>&1; then
+        if iptables -t nat -N SB_HY2_HOP >/dev/null 2>&1 && \
+           iptables -t nat -A SB_HY2_HOP -p udp --dport "${s}:${e}" -j REDIRECT --to-ports "$hp" >/dev/null 2>&1 && \
+           iptables -t nat -I PREROUTING 1 -j SB_HY2_HOP >/dev/null 2>&1; then
+            iptables -t nat -I OUTPUT 1 -d 127.0.0.1/32 -j SB_HY2_HOP >/dev/null 2>&1 || true
+            if need ip6tables && ip6tables -t nat -L >/dev/null 2>&1; then
+                if ip6tables -t nat -N SB_HY2_HOP >/dev/null 2>&1 && \
+                   ip6tables -t nat -A SB_HY2_HOP -p udp --dport "${s}:${e}" -j REDIRECT --to-ports "$hp" >/dev/null 2>&1; then
+                    ip6tables -t nat -I PREROUTING 1 -j SB_HY2_HOP >/dev/null 2>&1 || true
+                    ip6tables -t nat -I OUTPUT 1 -d ::1/128 -j SB_HY2_HOP >/dev/null 2>&1 || true
+                fi
+            fi
+            if iptables -t nat -S SB_HY2_HOP 2>/dev/null | grep -q -- "--to-ports ${hp}"; then
+                HOP_BACKEND="iptables"
+                return 0
+            fi
+        fi
+        clear_hy2_hop
+    fi
+
+    return 1
+}
+
+hy2_hop_active() { # 检查内核里是否真的存在 Hy2 端口跳跃规则
+    local hp=${1:-$(meta_get .hy2.port)}
+    [ -n "$hp" ] || return 1
+    if need nft; then
+        nft list table inet sb_hy2_hop 2>/dev/null | grep -q "redirect to :${hp}" && { printf 'nftables(inet)'; return 0; }
+        nft list table ip sb_hy2_hop 2>/dev/null | grep -q "redirect to :${hp}" && { printf 'nftables(ip)'; return 0; }
+    fi
+    if need iptables; then
+        iptables -t nat -S SB_HY2_HOP 2>/dev/null | grep -q -- "--to-ports ${hp}" && { printf 'iptables'; return 0; }
+    fi
+    return 1
+}
+
+sync_hy2_hop() { # 根据 meta.json 同步端口跳跃 NAT 规则
+    [ -f "$META" ] || return 0
+    local hs he hp
+    hs=$(meta_get .hy2.hop_start); he=$(meta_get .hy2.hop_end); hp=$(meta_get .hy2.port)
+    if proto_on hy2 && [[ "$hs" =~ ^[0-9]+$ ]] && [[ "$he" =~ ^[0-9]+$ ]] && (( hs > 0 && he > hs )) && [[ "$hp" =~ ^[0-9]+$ ]] && (( hp > 0 )); then
+        apply_hy2_hop "$hs" "$he" "$hp"
+        return $?
+    else
+        clear_hy2_hop
+        return 0
+    fi
 }
 
 # ------------------------------ 端口可达性自检 ------------------------------
@@ -398,12 +587,28 @@ check_ports_report() { # check_ports_report <base> <subp>
             ok)           printf '  %-7s %-5s %-10s %-8s %s\n' "${rp%/*}" "${rp#*/}" "$pname" "监听中" "${C_G}正常${C_N}" ;;
             notlistening) printf '  %-7s %-5s %-10s %-8s %s\n' "${rp%/*}" "${rp#*/}" "$pname" "未监听" "${C_R}异常${C_N}"; bad=1 ;;
             localblocked) printf '  %-7s %-5s %-10s %-8s %s\n' "${rp%/*}" "${rp#*/}" "$pname" "本机拒连" "${C_R}异常${C_N}"; bad=1 ;;
-            natonly)      printf '  %-7s %-5s %-10s %-8s %s\n' "${rp%/*}" "${r#*/}" "$pname" "仅内网" "${C_Y}需映射${C_N}"; bad=1 ;;
+            natonly)      printf '  %-7s %-5s %-10s %-8s %s\n' "${rp%/*}" "${rp#*/}" "$pname" "仅内网" "${C_Y}需映射${C_N}"; bad=1 ;;
         esac
     done
+    local hy_hs hy_he hy_hp hy_obfs hy_be
+    hy_hs=$(meta_get .hy2.hop_start); hy_he=$(meta_get .hy2.hop_end)
+    hy_hp=$(meta_get .hy2.port); hy_obfs=$(meta_get .hy2.obfs)
+    if proto_on hy2 && [[ "$hy_hs" =~ ^[0-9]+$ ]] && [[ "$hy_he" =~ ^[0-9]+$ ]] && (( hy_hs > 0 && hy_he > hy_hs )); then
+        if hy_be=$(hy2_hop_active "$hy_hp"); then
+            printf '  %-13s %-5s %-10s %-8s %s\n' "${hy_hs}-${hy_he}" "udp" "hy2-hop" "转发->${hy_hp}" "${C_G}正常 (${hy_be})${C_N}"
+        else
+            printf '  %-13s %-5s %-10s %-8s %s\n' "${hy_hs}-${hy_he}" "udp" "hy2-hop" "规则缺失" "${C_R}异常${C_N}"
+            bad=1
+        fi
+    fi
     line
+    if proto_on hy2; then
+        printf '  Hy2 抗QoS: 混淆=%s   端口跳跃=%s\n' \
+            "${hy_obfs:-未开启}" \
+            "$(if [[ "$hy_hs" =~ ^[0-9]+$ ]] && [[ "$hy_he" =~ ^[0-9]+$ ]] && (( hy_hs > 0 && hy_he > hy_hs )); then printf 'UDP %s-%s -> %s (间隔 %ss)' "$hy_hs" "$hy_he" "$hy_hp" "$(meta_get .hy2.hop_interval)"; else printf '未开启'; fi)"
+    fi
     if [ "$bad" -ne 0 ]; then
-        warn "存在异常端口。若上面显示'未监听'但服务在跑, 先看 $LOG_DIR/sing-box.log"
+        warn "存在异常端口或转发规则。若上面显示'未监听'但服务在跑, 先看 $LOG_DIR/sing-box.log; 跳跃规则缺失可在菜单里重新应用"
     else
         ok "已启用协议的端口在本机侧全部就绪"
     fi
@@ -436,12 +641,19 @@ check_ports_report() { # check_ports_report <base> <subp>
             *)   need_tcp="$need_tcp ${rp2%/*}" ;;
         esac
     done
+    if proto_on hy2 && [[ "$hy_hs" =~ ^[0-9]+$ ]] && [[ "$hy_he" =~ ^[0-9]+$ ]] && (( hy_hs > 0 && hy_he > hy_hs )); then
+        need_udp="$need_udp ${hy_hs}-${hy_he}"
+    fi
     printf '\n  %s云厂商安全组需要放行的端口%s (脚本改不到, 需在控制台手动加):\n' "$C_Y" "$C_N"
     [ -n "$(echo $need_tcp | tr -d ' ')" ] && \
         printf '    TCP  %s\n' "$(echo $need_tcp | tr ' ' ',' | sed 's/,/, /g')"
     [ -n "$(echo $need_udp | tr -d ' ')" ] && \
         printf '    UDP  %s\n' "$(echo $need_udp | tr ' ' ',' | sed 's/,/, /g')"
-    printf '    省事做法: 直接放行 TCP %s-%s 与 UDP %s-%s 整段\n' "$base" "$((base+7))" "$base" "$((base+7))"
+    if proto_on hy2 && [[ "$hy_hs" =~ ^[0-9]+$ ]] && [[ "$hy_he" =~ ^[0-9]+$ ]] && (( hy_hs > 0 && hy_he > hy_hs )); then
+        printf '    省事做法: 放行 TCP %s-%s、UDP %s-%s 以及 Hy2 跳跃段 UDP %s-%s\n' "$base" "$((base+7))" "$base" "$((base+7))" "$hy_hs" "$hy_he"
+    else
+        printf '    省事做法: 直接放行 TCP %s-%s 与 UDP %s-%s 整段\n' "$base" "$((base+7))" "$base" "$((base+7))"
+    fi
     printf '    别忘了保留 TCP 22 (SSH), 否则会把自己锁在外面\n'
 
     printf '\n  %s本机侧正常 ≠ 外部能连%s。从另一台机器验证:\n' "$C_Y" "$C_N"
@@ -551,6 +763,8 @@ write_config() {
       --arg rpriv "$(meta_get .reality.private_key)" \
       --arg rsid "$(meta_get .reality.short_id)" \
       --arg hyp "$(meta_get .hy2.password)" \
+      --arg hyobfs "$(meta_get .hy2.obfs)" \
+      --arg hyobfspw "$(meta_get .hy2.obfs_password)" \
       --arg tpw "$(meta_get .tuic.password)" \
       --arg apw "$(meta_get .anytls.password)" \
       --arg spw "$(meta_get .ss2022.password)" \
@@ -572,13 +786,15 @@ write_config() {
                   reality:{ enabled:true, handshake:{server:$sni, server_port:443},
                             private_key:$rpriv, short_id:[$rsid] } }
         } else empty end),
-        (if on("hy2") then {
+        (if on("hy2") then ({
             type:"hysteria2", tag:"hysteria2", listen:"::", listen_port:$hp,
             users:[{password:$hyp}],
             masquerade:"https://www.bing.com",
             tls:{ enabled:true, alpn:["h3"], min_version:"1.3", max_version:"1.3",
                   certificate_path:$cert, key_path:$key }
-        } else empty end),
+        } + (if $hyobfs != "" and $hyobfspw != "" then {
+            obfs:{ type:$hyobfs, password:$hyobfspw }
+        } else {} end)) else empty end),
         (if on("tuic") then {
             type:"tuic", tag:"tuic", listen:"::", listen_port:$tp,
             users:[{uuid:$uuid, password:$tpw}],
@@ -690,6 +906,7 @@ User=root
 WorkingDirectory=${WORK_DIR}
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+ExecStartPre=-/usr/bin/env bash ${WORK_DIR}/sb.sh --apply-hop
 ExecStart=${BIN} run -c ${CONF}
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
@@ -729,6 +946,9 @@ pidfile="/run/sing-box.pid"
 output_log="${LOG_DIR}/openrc.log"
 error_log="${LOG_DIR}/openrc.log"
 depend() { need net; }
+start_pre() {
+    [ -f "${WORK_DIR}/sb.sh" ] && /usr/bin/env bash "${WORK_DIR}/sb.sh" --apply-hop >/dev/null 2>&1 || true
+}
 EOF
         chmod +x /etc/init.d/sing-box
         if [ "${subp:-0}" != "0" ]; then
@@ -821,14 +1041,23 @@ sub_urls() {
     printf 'http://%s:%s/%s/' "$ip" "$p" "$t"
 }
 
+uri_encode() { jq -rn --arg v "$1" '$v|@uri'; }
+
 build_client_configs() {
     [ -f "$META" ] || return 0
     local ip isp uuid sni rp hp tp ap sp trp vp rsid rpub csha d
+    local hy_pw hy_obfs hy_obfs_pw hy_hs hy_he hy_hi hy_qs
     ip=$(meta_get .ip); isp=$(meta_get .isp); uuid=$(meta_get .uuid)
     sni=$(meta_get .reality.sni); rp=$(meta_get .reality.port); rsid=$(meta_get .reality.short_id)
     rpub=$(meta_get .reality.public_key); csha=$(meta_get .cert_sha256)
     hp=$(meta_get .hy2.port); tp=$(meta_get .tuic.port); ap=$(meta_get .anytls.port)
     sp=$(meta_get .ss2022.port); trp=$(meta_get .trojan.port); vp=$(meta_get .vmess.port)
+    hy_pw=$(meta_get .hy2.password)
+    hy_obfs=$(meta_get .hy2.obfs); hy_obfs_pw=$(meta_get .hy2.obfs_password)
+    hy_hs=$(meta_get .hy2.hop_start); hy_he=$(meta_get .hy2.hop_end); hy_hi=$(meta_get .hy2.hop_interval)
+    [[ "$hy_hs" =~ ^[0-9]+$ ]] || hy_hs=0
+    [[ "$hy_he" =~ ^[0-9]+$ ]] || hy_he=0
+    [[ "$hy_hi" =~ ^[0-9]+$ ]] && (( hy_hi >= 5 )) || hy_hi=30
     [ -n "$isp" ] || isp=node
     [ -n "$sni" ] || sni=$DEFAULT_SNI
     d=$(sub_dir_of)
@@ -843,8 +1072,17 @@ build_client_configs() {
     proto_on reality && printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&headerType=none#%s-reality\n' \
         "$uuid" "$ip" "$rp" "$sni" "$rpub" "$rsid" "$isp" >>"${d}/v2ray"
 
-    proto_on hy2 && printf 'hysteria2://%s@%s:%s/?sni=www.bing.com&alpn=h3&insecure=1&pinSHA256=%s#%s-hy2\n' \
-        "$(meta_get .hy2.password)" "$ip" "$hp" "$csha" "$isp" >>"${d}/v2ray"
+    if proto_on hy2; then
+        hy_qs="sni=www.bing.com&alpn=h3&insecure=1&pinSHA256=${csha}"
+        if [ -n "$hy_obfs" ] && [ -n "$hy_obfs_pw" ]; then
+            hy_qs="${hy_qs}&obfs=$(uri_encode "$hy_obfs")&obfs-password=$(uri_encode "$hy_obfs_pw")"
+        fi
+        if (( hy_hs > 0 && hy_he > hy_hs )); then
+            hy_qs="${hy_qs}&mport=${hy_hs}-${hy_he}"
+        fi
+        printf 'hysteria2://%s@%s:%s/?%s#%s-hy2\n' \
+            "$(uri_encode "$hy_pw")" "$ip" "$hp" "$hy_qs" "$isp" >>"${d}/v2ray"
+    fi
 
     proto_on tuic && printf 'tuic://%s:%s@%s:%s?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=www.bing.com&allow_insecure=1#%s-tuic\n' \
         "$uuid" "$(meta_get .tuic.password)" "$ip" "$tp" "$isp" >>"${d}/v2ray"
@@ -899,17 +1137,27 @@ EOF
       public-key: ${rpub}
       short-id: ${rsid}
 EOF
-        proto_on hy2 && cat <<EOF
+        if proto_on hy2; then
+            cat <<EOF
   - name: "${isp}-hy2"
     type: hysteria2
     server: ${ip}
     port: ${hp}
-    password: $(meta_get .hy2.password)
+EOF
+            if (( hy_hs > 0 && hy_he > hy_hs )); then
+                printf '    ports: "%s-%s"\n    hop-interval: %s\n' "$hy_hs" "$hy_he" "$hy_hi"
+            fi
+            printf '    password: %s\n' "$(printf '%s' "$hy_pw" | jq -Rs .)"
+            if [ -n "$hy_obfs" ] && [ -n "$hy_obfs_pw" ]; then
+                printf '    obfs: %s\n    obfs-password: %s\n' "$hy_obfs" "$(printf '%s' "$hy_obfs_pw" | jq -Rs .)"
+            fi
+            cat <<EOF
     sni: www.bing.com
     skip-cert-verify: true
     alpn:
       - h3
 EOF
+        fi
         proto_on tuic && cat <<EOF
   - name: "${isp}-tuic"
     type: tuic
@@ -996,9 +1244,15 @@ EOF
             emit "$obj"
         fi
         if proto_on hy2; then
-            obj=$(jq -cn --arg s "$ip" --argjson p "${hp:-0}" --arg pw "$(meta_get .hy2.password)" \
-              '{type:"hysteria2",tag:"proxy-hy2",server:$s,server_port:$p,password:$pw,
-                tls:{enabled:true,server_name:"www.bing.com",alpn:["h3"],insecure:true}}')
+            obj=$(jq -cn --arg s "$ip" --argjson p "${hp:-0}" --arg pw "$hy_pw" \
+              --arg obfs "$hy_obfs" --arg obfspw "$hy_obfs_pw" \
+              --argjson hs "${hy_hs:-0}" --argjson he "${hy_he:-0}" --argjson hi "${hy_hi:-30}" \
+              '({type:"hysteria2",tag:"proxy-hy2",server:$s,password:$pw,
+                 tls:{enabled:true,server_name:"www.bing.com",alpn:["h3"],insecure:true}}
+                + (if $hs > 0 and $he > $hs then {server_ports:["\($hs):\($he)"], hop_interval:"\($hi)s"}
+                   else {server_port:$p} end)
+                + (if $obfs != "" and $obfspw != "" then {obfs:{type:$obfs, password:$obfspw}}
+                   else {} end))')
             emit "$obj"
         fi
         if proto_on tuic; then
@@ -1071,6 +1325,17 @@ show_info() {
     printf '  IP   : %s  (%s)\n' "$(meta_get .ip)" "$(meta_get .isp)"
     printf '  配置 : %s\n' "$CONF"
     printf '  订阅 : %s\n' "$(sub_urls)"
+    if proto_on hy2; then
+        local hy_obfs hy_hs hy_he hy_hi hy_hp hop_desc
+        hy_obfs=$(meta_get .hy2.obfs); hy_hp=$(meta_get .hy2.port)
+        hy_hs=$(meta_get .hy2.hop_start); hy_he=$(meta_get .hy2.hop_end); hy_hi=$(meta_get .hy2.hop_interval)
+        if [[ "$hy_hs" =~ ^[0-9]+$ ]] && [[ "$hy_he" =~ ^[0-9]+$ ]] && (( hy_hs > 0 && hy_he > hy_hs )); then
+            hop_desc="UDP ${hy_hs}-${hy_he} -> ${hy_hp} (间隔 ${hy_hi:-30}s)"
+        else
+            hop_desc="未开启"
+        fi
+        printf '  Hy2  : 混淆=%s   端口跳跃=%s\n' "${hy_obfs:-未开启}" "$hop_desc"
+    fi
     line
     sed 's/^/  /' "${d}/v2ray" 2>/dev/null
     line
@@ -1101,9 +1366,20 @@ show_info() {
 
 # ------------------------------ 端口/凭证 ------------------------------
 set_ports() {
-    local b; b=$(ask "起始端口 (将连续占用 8 个)" "$(meta_get .reality.port)")
+    local b hs he nhs nhe fw_ports=()
+    b=$(ask "起始端口 (将连续占用 8 个)" "$(meta_get .reality.port)")
     [[ "$b" =~ ^[0-9]+$ ]] || { err "端口必须为数字"; return 1; }
     (( b < 1024 || b + 7 > 65535 )) && { err "端口范围不合法"; return 1; }
+    hs=$(meta_get .hy2.hop_start); he=$(meta_get .hy2.hop_end)
+    [[ "$hs" =~ ^[0-9]+$ ]] || hs=0
+    [[ "$he" =~ ^[0-9]+$ ]] || he=0
+    if proto_on hy2 && (( hs > 0 && he > hs && he >= b && hs <= b + 7 )); then
+        read -r nhs nhe <<< "$(pick_hop_range "$b")"
+        warn "原 Hy2 跳跃段 ${hs}-${he} 与新端口块重叠, 自动调整为 ${nhs}-${nhe}"
+        hs=$nhs; he=$nhe
+        jq --argjson hs "$hs" --argjson he "$he" '.hy2.hop_start=$hs | .hy2.hop_end=$he' \
+            "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+    fi
     jq --argjson b "$b" '
       .reality.port=$b | .hy2.port=($b+1) | .tuic.port=($b+2) | .anytls.port=($b+3)
       | .trojan.port=($b+4) | .ss2022.port=($b+5) | .sub.port=($b+6) | .vmess.port=($b+7)' \
@@ -1111,19 +1387,36 @@ set_ports() {
     write_config || return 1
     write_services
     reload_service
+    if proto_on hy2 && (( hs > 0 && he > hs )); then
+        if sync_hy2_hop; then
+            ok "Hy2 端口跳跃已更新: UDP ${hs}-${he} -> $((b+1)) (${HOP_BACKEND})"
+        else
+            warn "Hy2 端口跳跃规则更新失败, 已自动关闭端口跳跃"
+            jq '.hy2.hop_start=0 | .hy2.hop_end=0' "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+            hs=0; he=0
+        fi
+    fi
+    fw_ports=("$b/tcp" "$((b+1))/udp" "$((b+2))/udp" "$((b+3))/tcp" \
+              "$((b+4))/tcp" "$((b+5))/tcp" "$((b+6))/tcp" "$((b+7))/tcp")
+    if proto_on hy2 && (( hs > 0 && he > hs )); then
+        fw_ports+=("${hs}-${he}/udp")
+    fi
+    open_firewall "${fw_ports[@]}"
     [ "$(meta_get .sub.port)" != "0" ] && svc sb-sub restart
     build_client_configs
     show_info
 }
 
 regen_credentials() {
-    info "重新生成 UUID / 各协议密码 / Reality 密钥 ..."
+    info "重新生成 UUID / 各协议密码 / Reality 密钥 / Hy2 混淆密码 ..."
     reality_keypair
     tput civis 2>/dev/null
-    jq --arg u "$(new_uuid)" --arg hy "$(gen_secret 24)" --arg tp "$(gen_secret 24)" \
-       --arg ap "$(gen_secret 24)" --arg tr "$(gen_secret 24)" \
+    jq --arg u "$(new_uuid)" --arg hy "$(gen_secret 24)" --arg hyob "$(gen_secret 24)" \
+       --arg tp "$(gen_secret 24)" --arg ap "$(gen_secret 24)" --arg tr "$(gen_secret 24)" \
        --arg rk "$RK_PRIV" --arg rp "$RK_PUB" --arg rs "$RK_SID" \
-       '.uuid=$u | .hy2.password=$hy | .tuic.password=$tp | .anytls.password=$ap
+       '.uuid=$u | .hy2.password=$hy
+        | (if (.hy2.obfs//"") != "" then .hy2.obfs_password=$hyob else . end)
+        | .tuic.password=$tp | .anytls.password=$ap
         | .trojan.password=$tr | .reality.private_key=$rk | .reality.public_key=$rp | .reality.short_id=$rs' \
        "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
     tput cnorm 2>/dev/null
@@ -1147,8 +1440,12 @@ add_proto() {
                '.reality={port:$p,sni:$sni,private_key:$pk,public_key:$pub,short_id:$sid}' \
                "$META" >"${META}.tmp" && mv "${META}.tmp" "$META" ;;
         hy2)
+            local hs=0 he=0
             p=$(pick_one $((b+1)) udp)
-            jq --argjson p "$p" --arg pw "$(gen_secret 24)" '.hy2={port:$p,password:$pw}' \
+            read -r hs he <<< "$(pick_hop_range "$b")"
+            jq --argjson p "$p" --arg pw "$(gen_secret 24)" --arg obpw "$(gen_secret 24)" \
+               --argjson hs "$hs" --argjson he "$he" \
+               '.hy2={port:$p,password:$pw,obfs:"salamander",obfs_password:$obpw,hop_start:$hs,hop_end:$he,hop_interval:30}' \
                "$META" >"${META}.tmp" && mv "${META}.tmp" "$META" ;;
         tuic)
             p=$(pick_one $((b+2)) udp)
@@ -1182,6 +1479,22 @@ add_proto() {
         err "$t 启用失败, 已回滚"; return 1
     fi
     [ "$t" = vmess ] && enable_argo
+    if [ "$t" = hy2 ]; then
+        local hs he
+        hs=$(meta_get .hy2.hop_start); he=$(meta_get .hy2.hop_end)
+        if (( ${hs:-0} > 0 && ${he:-0} > ${hs:-0} )); then
+            if apply_hy2_hop "$hs" "$he" "$p"; then
+                ok "Hysteria2 端口跳跃已启用: UDP ${hs}-${he} -> ${p} (${HOP_BACKEND})"
+                open_firewall "${p}/udp" "${hs}-${he}/udp"
+            else
+                warn "端口跳跃规则写入失败, 已回退为单端口模式"
+                jq '.hy2.hop_start=0 | .hy2.hop_end=0' "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+                open_firewall "${p}/udp"
+            fi
+        else
+            open_firewall "${p}/udp"
+        fi
+    fi
     reload_service && build_client_configs && ok "$t 已启用 (端口 $p)"
 }
 
@@ -1191,6 +1504,7 @@ del_proto() {
     n=$(jq -r '.enabled|length' "$META")
     [ "$n" -le 1 ] && { err "至少需保留一个协议"; return 1; }
     jq --arg t "$t" '.enabled -= [$t]' "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+    [ "$t" = hy2 ] && clear_hy2_hop
     write_config && reload_service && build_client_configs && ok "$t 已移除"
 }
 
@@ -1335,12 +1649,21 @@ do_install() {
 
     # 重装前先停掉旧实例, 否则旧进程继续占端口导致端口探测误判
     local KEEP_ENABLED="" OLD_BASE="" OLD_SUB="" KEEP_TOKEN=""
+    local OLD_HY2_HAS_OBFS="false" OLD_HY2_OBFS="" OLD_HY2_OBFS_PW=""
+    local OLD_HY2_HAS_HOP="false" OLD_HY2_HOP_START="0" OLD_HY2_HOP_END="0" OLD_HY2_HOP_INT="30"
     if [ -f "$META" ]; then
         warn "检测到已安装, 将覆盖配置(原有节点信息会更新)"
         KEEP_ENABLED=$(jq -r '(.enabled // []) | join(",")' "$META" 2>/dev/null)
         OLD_BASE=$(jq -r '.reality.port // empty' "$META" 2>/dev/null)
         OLD_SUB=$(jq -r '.sub.port // empty' "$META" 2>/dev/null)
         KEEP_TOKEN=$(jq -r '.sub.token // empty' "$META" 2>/dev/null)
+        OLD_HY2_HAS_OBFS=$(jq -r '(.hy2 // {} | has("obfs"))' "$META" 2>/dev/null)
+        OLD_HY2_OBFS=$(jq -r '.hy2.obfs // empty' "$META" 2>/dev/null)
+        OLD_HY2_OBFS_PW=$(jq -r '.hy2.obfs_password // empty' "$META" 2>/dev/null)
+        OLD_HY2_HAS_HOP=$(jq -r '(.hy2 // {} | has("hop_start"))' "$META" 2>/dev/null)
+        OLD_HY2_HOP_START=$(jq -r '.hy2.hop_start // 0' "$META" 2>/dev/null)
+        OLD_HY2_HOP_END=$(jq -r '.hy2.hop_end // 0' "$META" 2>/dev/null)
+        OLD_HY2_HOP_INT=$(jq -r '.hy2.hop_interval // 30' "$META" 2>/dev/null)
         SB_RESERVING=0
         svc sing-box stop >/dev/null 2>&1
         svc sb-sub stop >/dev/null 2>&1
@@ -1352,6 +1675,9 @@ do_install() {
     need sha256sum || pkg_install coreutils
     need python3 || pkg_install python3
     need qrencode || pkg_install qrencode
+    if [ "${HY2_HOP:-auto}" != "0" ] && ! need nft && ! need iptables; then
+        pkg_install nftables >/dev/null 2>&1 || true
+    fi
     for c in curl jq openssl tar; do need "$c" || die "依赖缺失: $c"; done
 
     resolve_version
@@ -1376,6 +1702,53 @@ do_install() {
         else subp=$((base+6)); fi
     fi
 
+    # Hysteria2 混淆 (默认开启 salamander, 可用 HY2_OBFS=0 关闭)
+    local hy_obfs="" hy_obfs_pw=""
+    if [ -n "${HY2_OBFS+x}" ]; then
+        case "${HY2_OBFS}" in
+            0|off|false|no|none) hy_obfs=""; hy_obfs_pw="" ;;
+            *) hy_obfs="salamander"; hy_obfs_pw="${HY2_OBFS_PASSWORD:-${OLD_HY2_OBFS_PW:-$(gen_secret 24)}}" ;;
+        esac
+    elif [ "$OLD_HY2_HAS_OBFS" = "true" ]; then
+        hy_obfs="$OLD_HY2_OBFS"
+        [ -n "$hy_obfs" ] && hy_obfs_pw="${HY2_OBFS_PASSWORD:-${OLD_HY2_OBFS_PW:-$(gen_secret 24)}}"
+    else
+        hy_obfs="salamander"
+        hy_obfs_pw="${HY2_OBFS_PASSWORD:-$(gen_secret 24)}"
+    fi
+
+    # Hysteria2 端口跳跃 (默认 auto 自动避开协议端口, 可用 HY2_HOP=0 关闭或 HY2_HOP=20000-25000 指定)
+    local hy_hs=0 hy_he=0 hy_hi="${HY2_HOP_INTERVAL:-${OLD_HY2_HOP_INT:-30}}" parsed_hop=""
+    [[ "$hy_hi" =~ ^[0-9]+$ ]] && (( hy_hi >= 5 )) || hy_hi=30
+    if [ -n "${HY2_HOP+x}" ]; then
+        case "${HY2_HOP}" in
+            0|off|false|no|none|"") hy_hs=0; hy_he=0 ;;
+            1|auto|on|true) read -r hy_hs hy_he <<< "$(pick_hop_range "$base")" ;;
+            *)
+                if parsed_hop=$(parse_hop_range "$HY2_HOP"); then
+                    read -r hy_hs hy_he <<< "$parsed_hop"
+                    if ! validate_hop_range "$hy_hs" "$hy_he" "$((base+2))" "$((base+1))"; then
+                        warn "HY2_HOP=${HY2_HOP} 冲突, 自动改选不重叠的跳跃端口段"
+                        read -r hy_hs hy_he <<< "$(pick_hop_range "$base")"
+                    fi
+                else
+                    warn "HY2_HOP=${HY2_HOP} 格式无效 (示例: 20000-25000), 自动选择跳跃端口段"
+                    read -r hy_hs hy_he <<< "$(pick_hop_range "$base")"
+                fi ;;
+        esac
+    elif [ "$OLD_HY2_HAS_HOP" = "true" ]; then
+        hy_hs=${OLD_HY2_HOP_START:-0}; hy_he=${OLD_HY2_HOP_END:-0}
+        if [[ "$hy_hs" =~ ^[0-9]+$ ]] && [[ "$hy_he" =~ ^[0-9]+$ ]] && (( hy_hs > 0 && hy_he > hy_hs )); then
+            if (( hy_he >= base && hy_hs <= base + 7 )); then
+                read -r hy_hs hy_he <<< "$(pick_hop_range "$base")"
+            fi
+        else
+            hy_hs=0; hy_he=0
+        fi
+    else
+        read -r hy_hs hy_he <<< "$(pick_hop_range "$base")"
+    fi
+
     local ip isp uuid
     ip=$(get_public_ip); isp=$(get_isp); uuid=${UUID:-$(new_uuid)}
     ok "公网 IP: $ip  ($isp)"
@@ -1384,7 +1757,9 @@ do_install() {
       --arg ver "$VER" --arg ip "$ip" --arg isp "$isp" --arg uuid "$uuid" \
       --argjson b "$base" --argjson subp "$subp" \
       --arg rk "$RK_PRIV" --arg rpub "$RK_PUB" --arg rsid "$RK_SID" \
-      --arg hy "$(gen_secret 24)" --arg tp "$(gen_secret 24)" \
+      --arg hy "$(gen_secret 24)" --arg hyobfs "$hy_obfs" --arg hyobfspw "$hy_obfs_pw" \
+      --argjson hyhs "$hy_hs" --argjson hyhe "$hy_he" --argjson hyhi "$hy_hi" \
+      --arg tp "$(gen_secret 24)" \
       --arg ap "$(gen_secret 24)" --arg tr "$(gen_secret 24)" \
       --arg sni "${SNI:-$DEFAULT_SNI}" --arg csha "$CERT_SHA" \
       --arg cfip "${CFIP:-cdns.doon.eu.org}" --arg cfport "${CFPORT:-443}" \
@@ -1393,7 +1768,8 @@ do_install() {
       '{version:$ver, installed_at:$ts, ip:$ip, isp:$isp, uuid:$uuid, cert_sha256:$csha,
         cfip:$cfip, cfport:$cfport,
         reality:{port:$b, sni:$sni, private_key:$rk, public_key:$rpub, short_id:$rsid},
-        hy2:{port:($b+1), password:$hy},
+        hy2:{port:($b+1), password:$hy, obfs:$hyobfs, obfs_password:$hyobfspw,
+             hop_start:$hyhs, hop_end:$hyhe, hop_interval:$hyhi},
         tuic:{port:($b+2), password:$tp},
         anytls:{port:($b+3), password:$ap},
         trojan:{port:($b+4), password:$tr},
@@ -1416,8 +1792,24 @@ do_install() {
     fi
     ok "sing-box 已启动"
 
-    open_firewall "$base/tcp" "$((base+1))/udp" "$((base+2))/udp" "$((base+3))/tcp" \
-                  "$((base+4))/tcp" "$((base+5))/tcp" "$((base+6))/tcp" "$((base+7))/tcp"
+    if proto_on hy2 && (( hy_hs > 0 && hy_he > hy_hs )); then
+        if apply_hy2_hop "$hy_hs" "$hy_he" "$((base+1))"; then
+            ok "Hysteria2 端口跳跃已启用: UDP ${hy_hs}-${hy_he} -> $((base+1)) (${HOP_BACKEND})"
+        else
+            warn "端口跳跃规则写入失败(可能缺少 CAP_NET_ADMIN 或内核不支持 NAT), 已自动回退为单端口模式"
+            jq '.hy2.hop_start=0 | .hy2.hop_end=0' "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+            hy_hs=0; hy_he=0
+        fi
+    else
+        clear_hy2_hop
+    fi
+
+    local fw_ports=("$base/tcp" "$((base+1))/udp" "$((base+2))/udp" "$((base+3))/tcp" \
+                    "$((base+4))/tcp" "$((base+5))/tcp" "$((base+6))/tcp" "$((base+7))/tcp")
+    if proto_on hy2 && (( hy_hs > 0 && hy_he > hy_hs )); then
+        fw_ports+=("${hy_hs}-${hy_he}/udp")
+    fi
+    open_firewall "${fw_ports[@]}"
 
     # 必须先落地 sb.sh / subsrv.py, 否则订阅服务(依赖 subsrv.py)起不来
     install_shortcut
@@ -1450,6 +1842,7 @@ do_uninstall() {
     local c s
     c=$(ask "确认卸载 sing-box? (y/N)" "N")
     [[ "$c" =~ ^[Yy]$ ]] || { info "已取消"; return 0; }
+    clear_hy2_hop
     for s in sing-box sb-sub sb-argo; do svc "$s" disable >/dev/null 2>&1; done
     if [ "$INIT" = systemd ]; then
         rm -f /etc/systemd/system/sing-box.service /etc/systemd/system/sb-sub.service /etc/systemd/system/sb-argo.service
@@ -1556,6 +1949,111 @@ menu_argo() {
     ask "回车继续" "" >/dev/null
 }
 
+menu_hy2() {
+    local c obfs obpw hs he hi hp tp spec parsed ns ne be
+    while true; do
+        clear; title "========== Hysteria2 抗 QoS (端口跳跃 / 混淆) =========="
+        hp=$(meta_get .hy2.port); tp=$(meta_get .tuic.port)
+        obfs=$(meta_get .hy2.obfs); obpw=$(meta_get .hy2.obfs_password)
+        hs=$(meta_get .hy2.hop_start); he=$(meta_get .hy2.hop_end); hi=$(meta_get .hy2.hop_interval)
+        [[ "$hs" =~ ^[0-9]+$ ]] || hs=0
+        [[ "$he" =~ ^[0-9]+$ ]] || he=0
+        [[ "$hi" =~ ^[0-9]+$ ]] && (( hi >= 5 )) || hi=30
+        printf '  Hy2 协议 : %s (主端口 %s/udp)\n' "$(proto_on hy2 && printf '%s已启用%s' "$C_G" "$C_N" || printf '未启用')" "${hp:-?}"
+        if [ -n "$obfs" ] && [ -n "$obpw" ]; then
+            printf '  流量混淆 : %s已开启%s (%s, 密码: %s)\n' "$C_G" "$C_N" "$obfs" "$obpw"
+        else
+            printf '  流量混淆 : 未开启\n'
+        fi
+        if (( hs > 0 && he > hs )); then
+            if be=$(hy2_hop_active "$hp"); then
+                printf '  端口跳跃 : %s已开启%s (UDP %s-%s -> %s, 间隔 %ss, 规则: %s)\n' "$C_G" "$C_N" "$hs" "$he" "$hp" "$hi" "$be"
+            else
+                printf '  端口跳跃 : %s已配置但内核规则未生效%s (UDP %s-%s -> %s, 间隔 %ss)\n' "$C_Y" "$C_N" "$hs" "$he" "$hp" "$hi"
+            fi
+        else
+            printf '  端口跳跃 : 未开启\n'
+        fi
+        line
+        cat <<'EOM'
+  1) 开启 / 关闭 流量混淆 (Salamander)
+  2) 修改 / 重置 混淆密码
+  3) 开启 / 修改 端口跳跃范围
+  4) 修改 跳跃时间间隔 (秒)
+  5) 关闭 端口跳跃
+  6) 重新应用内核跳跃规则
+  0) 返回
+EOM
+        line
+        c=$(ask "选择" "")
+        case "$c" in
+            1)
+                if [ -n "$obfs" ]; then
+                    jq '.hy2.obfs=""' "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+                    write_config && reload_service && build_client_configs && ok "已关闭 Salamander 混淆 (请更新客户端订阅)"
+                else
+                    [ -n "$obpw" ] || obpw=$(gen_secret 24)
+                    jq --arg pw "$obpw" '.hy2.obfs="salamander" | .hy2.obfs_password=$pw' \
+                        "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+                    write_config && reload_service && build_client_configs && ok "已开启 Salamander 混淆 (请更新客户端订阅)"
+                fi ;;
+            2)
+                obpw=$(ask "新混淆密码 (回车随机生成)" "")
+                [ -n "$obpw" ] || obpw=$(gen_secret 24)
+                jq --arg pw "$obpw" '.hy2.obfs="salamander" | .hy2.obfs_password=$pw' \
+                    "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+                write_config && reload_service && build_client_configs && ok "混淆密码已更新: $obpw (请更新客户端订阅)" ;;
+            3)
+                local def_range
+                if (( hs > 0 && he > hs )); then def_range="${hs}-${he}"
+                else read -r ns ne <<< "$(pick_hop_range "$(meta_get .reality.port)")"; def_range="${ns}-${ne}"; fi
+                spec=$(ask "UDP 跳跃端口段 (如 20000-25000)" "$def_range")
+                if parsed=$(parse_hop_range "$spec"); then
+                    read -r ns ne <<< "$parsed"
+                    local check_tp=0; proto_on tuic && check_tp=${tp:-0}
+                    if validate_hop_range "$ns" "$ne" "$check_tp" "$hp"; then
+                        if apply_hy2_hop "$ns" "$ne" "$hp"; then
+                            jq --argjson s "$ns" --argjson e "$ne" --argjson i "$hi" \
+                                '.hy2.hop_start=$s | .hy2.hop_end=$e | .hy2.hop_interval=$i' \
+                                "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+                            open_firewall "${ns}-${ne}/udp"
+                            build_client_configs
+                            ok "端口跳跃已更新: UDP ${ns}-${ne} -> ${hp} (${HOP_BACKEND})"
+                            warn "请记得在云厂商安全组放行 UDP ${ns}-${ne}, 并在客户端重新导入订阅"
+                        else
+                            err "端口跳跃规则写入失败 (需 root / CAP_NET_ADMIN 且内核支持 nftables 或 iptables NAT)"
+                        fi
+                    fi
+                else
+                    err "端口段格式无效, 请输入如 20000-25000 (范围 1024-65535)"
+                fi ;;
+            4)
+                local ni; ni=$(ask "跳跃时间间隔 (秒, 最小 5)" "$hi")
+                if [[ "$ni" =~ ^[0-9]+$ ]] && (( ni >= 5 )); then
+                    jq --argjson i "$ni" '.hy2.hop_interval=$i' "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+                    build_client_configs
+                    ok "跳跃间隔已更新为 ${ni}s (请更新客户端订阅)"
+                else
+                    err "间隔必须为 >= 5 的整数"
+                fi ;;
+            5)
+                clear_hy2_hop
+                jq '.hy2.hop_start=0 | .hy2.hop_end=0' "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+                build_client_configs
+                ok "已关闭端口跳跃并清理 NAT 规则 (请更新客户端订阅)" ;;
+            6)
+                if (( hs > 0 && he > hs )); then
+                    if sync_hy2_hop; then ok "跳跃规则已生效: UDP ${hs}-${he} -> ${hp} (${HOP_BACKEND})"
+                    else err "规则应用失败"; fi
+                else
+                    warn "当前未开启端口跳跃"
+                fi ;;
+            0) return ;;
+        esac
+        ask "回车继续" "" >/dev/null
+    done
+}
+
 menu() {
     local c a
     while true; do
@@ -1578,7 +2076,8 @@ menu() {
    9) 重新生成 TLS 证书
   10) 查看日志
   11) 端口自检 (排查连不上)
-  12) 卸载 sing-box
+  12) Hysteria2 端口跳跃 / 混淆 (抗 UDP QoS)
+  13) 卸载 sing-box
    0) 退出
 EOM
         line
@@ -1587,7 +2086,7 @@ EOM
             1) show_info ;;
             2) a=$(ask "start/stop/restart/status" "status")
                case "$a" in
-                   start|stop|restart) svc sing-box "$a"; ok "已执行 $a" ;;
+                   start|stop|restart) svc sing-box "$a"; [ "$a" != stop ] && sync_hy2_hop >/dev/null 2>&1 || true; ok "已执行 $a" ;;
                    *) ok "状态: $(svc sing-box status)" ;;
                esac ;;
             3) set_ports ;;
@@ -1601,7 +2100,8 @@ EOM
                reload_service && build_client_configs && ok "证书已更新" ;;
             10) show_log ;;
             11) check_ports_report "$(meta_get .reality.port)" "$(meta_get .sub.port)" ;;
-            12) do_uninstall; return ;;
+            12) menu_hy2; continue ;;
+            13) do_uninstall; return ;;
             0) exit 0 ;;
             *) continue ;;
         esac
@@ -1627,10 +2127,16 @@ sing-box 一键脚本
   ENABLE_ARGO=1        ARGO_DOMAIN=xx           ARGO_AUTH=token|json
   SUB_PORT=端口        DISABLE_SUB=1
   OPEN_PORTS=auto|1|0 防火墙放行: auto=有ufw/firewalld才动(默认) 1=强制 0=跳过
+  HY2_OBFS=1|0         Hy2 Salamander 混淆 (默认 1 开启)
+  HY2_OBFS_PASSWORD=xx 自定义 Hy2 混淆密码 (默认随机)
+  HY2_HOP=auto|0|A-B   Hy2 UDP 端口跳跃 (默认 auto 自动选段, 0 关闭, 如 20000-25000)
+  HY2_HOP_INTERVAL=30  Hy2 端口跳跃间隔秒数 (默认 30, 最小 5)
   CFIP / CFPORT        SB_VERSION=固定内核版本
 
 示例:
   PORT=22000 bash <(curl -Ls ${SB_RAW_URL})
+  PORT=22000 HY2_HOP=30000-40000 bash <(curl -Ls ${SB_RAW_URL})
+  PORT=22000 HY2_HOP=0 HY2_OBFS=0 bash <(curl -Ls ${SB_RAW_URL})
   PORT=22000 OPEN_PORTS=1 bash <(curl -Ls ${SB_RAW_URL})   # 无 ufw/firewalld 时也直插 iptables
   ENABLE_ARGO=1 PORT=22000 bash <(curl -Ls ${SB_RAW_URL})
 EOF
@@ -1641,9 +2147,10 @@ main() {
         -i|--install)   require_root; do_install ;;
         -c|--check)     show_info ;;
         -p|--ports)     detect_os; check_ports_report "$(meta_get .reality.port)" "$(meta_get .sub.port)" ;;
-        -r|--restart)   require_root; reload_service ;;
+        -r|--restart)   require_root; sync_hy2_hop >/dev/null 2>&1 || true; reload_service ;;
         -v|--version)   [ -x "$BIN" ] && "$BIN" version || err "未安装" ;;
         -u|--uninstall) require_root; detect_os; do_uninstall ;;
+        --apply-hop)    [ -f "$META" ] && sync_hy2_hop >/dev/null 2>&1 || true ;;
         -h|--help)      usage ;;
         '')
             if [ -f "$META" ]; then require_root; detect_os; arch_detect; menu
