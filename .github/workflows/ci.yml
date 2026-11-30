@@ -20,6 +20,8 @@ jobs:
         run: bash tests/lint.sh
       - name: Hy2 端口跳跃与混淆单元测试
         run: bash tests/test_hy2_hop_obfs.sh
+      - name: IPv6 双栈与订阅服务单元测试
+        run: bash tests/test_ipv6.sh
       - name: Python 编译
         run: python3 -m py_compile subsrv.py
 

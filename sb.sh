@@ -27,6 +27,7 @@ DEFAULT_SNI="${DEFAULT_SNI:-www.iij.ad.jp}"
 
 # 环境变量:
 #   PORT=起始端口(连续占用 8 个) SNI=Reality伪装域名 UUID=指定UUID
+#   IP_MODE=auto|dual|v4|v6 (默认auto, 双栈机器同时生成IPv4+IPv6节点) IPV4=xx IPV6=xx
 #   ENABLE_ARGO=1 ARGO_DOMAIN=xx ARGO_AUTH=token|json
 #   SUB_PORT=订阅端口 DISABLE_SUB=1 不装订阅 OPEN_PORTS=1 自动放行防火墙
 #   HY2_OBFS=1|0 (默认1, Salamander混淆) HY2_OBFS_PASSWORD=自定义混淆密码
@@ -141,12 +142,49 @@ api_json() {
     else wget -q -T 15 -O - "$1" 2>/dev/null; fi
 }
 
+is_ipv6() {
+    local raw=${1//[\[\]]/}
+    [[ "$raw" == *:* ]]
+}
+
+ip_raw() { # 去掉 IPv6 外层方括号 (用于 YAML/JSON server 字段、nc 等)
+    printf '%s' "${1//[\[\]]/}"
+}
+
+ip_url() { # IPv6 自动包方括号 (用于 URI / HTTP 订阅地址), IPv4/域名原样返回
+    local raw; raw=$(ip_raw "$1")
+    [ -n "$raw" ] || return 0
+    if [[ "$raw" == *:* ]]; then printf '[%s]' "$raw"
+    else printf '%s' "$raw"; fi
+}
+
+get_public_ipv4() {
+    local ip url
+    for url in https://api.ipify.org https://ipv4.ip.sb https://v4.ident.me; do
+        ip=$(curl -4 -fsm 5 "$url" 2>/dev/null | tr -d '\r\n ')
+        if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf '%s' "$ip"; return 0
+        fi
+    done
+    return 1
+}
+
+get_public_ipv6() {
+    local ip url
+    for url in https://api6.ipify.org https://ipv6.ip.sb https://v6.ident.me https://api64.ipify.org; do
+        ip=$(curl -6 -fsm 5 "$url" 2>/dev/null | tr -d '\r\n ')
+        if [[ "$ip" == *:* ]] && [[ "$ip" =~ ^[0-9A-Fa-f:]+$ ]]; then
+            printf '%s' "$ip"; return 0
+        fi
+    done
+    return 1
+}
+
 get_public_ip() {
     local ip
-    ip=$(curl -4 -fsm 5 https://api.ipify.org 2>/dev/null || curl -4 -fsm 5 https://ip.sb 2>/dev/null)
-    [ -n "$ip" ] && { printf '%s' "$ip"; return; }
-    ip=$(curl -6 -fsm 5 https://api64.ipify.org 2>/dev/null)
-    [ -n "$ip" ] && printf '[%s]' "$ip" || printf '127.0.0.1'
+    ip=$(get_public_ipv4) && { printf '%s' "$ip"; return 0; }
+    ip=$(get_public_ipv6) && { printf '%s' "$ip"; return 0; }
+    printf '127.0.0.1'
 }
 
 get_isp() {
@@ -311,40 +349,47 @@ open_firewall() { # open_firewall 20338/tcp 20339/udp ...
             fi
         done <<< "$nft_chains"
         warn "nft 规则是内存态, 重启后失效。持久化: nft list ruleset > /etc/nftables.conf && systemctl enable nftables"
-    elif [ "$mode" = "1" ] && need nft && nft list chain inet filter input >/dev/null 2>&1; then
-        for r in "$@"; do
-            p=${r%/*}; pr=${r#*/}; p_dash=${p//:/-}
-            nft insert rule inet filter input "$pr" dport "$p_dash" counter accept 2>/dev/null
+    elif [ "$mode" = "1" ] && need nft; then
+        local nft_fam
+        for nft_fam in inet ip6; do
+            nft list chain "$nft_fam" filter input >/dev/null 2>&1 || continue
+            for r in "$@"; do
+                p=${r%/*}; pr=${r#*/}; p_dash=${p//:/-}
+                nft insert rule "$nft_fam" filter input "$pr" dport "$p_dash" counter accept 2>/dev/null
+            done
+            ok "nftables(${nft_fam} filter) 已放行: $*"
+            touched=1
         done
-        ok "nftables(inet filter) 已放行: $*"
-        touched=1
     fi
 
-    # ---------- 4. iptables (policy drop 才需要) ----------
-    if need iptables; then
+    # ---------- 4. iptables / ip6tables (policy drop 才需要) ----------
+    local ipt_cmd ipt_save
+    for ipt_cmd in iptables ip6tables; do
+        need "$ipt_cmd" || continue
+        [ "$ipt_cmd" = iptables ] && ipt_save="/etc/iptables/rules.v4" || ipt_save="/etc/iptables/rules.v6"
         local pol
-        pol=$(iptables -S INPUT 2>/dev/null | awk '/^-P INPUT/ {print $3; exit}')
+        pol=$("$ipt_cmd" -S INPUT 2>/dev/null | awk '/^-P INPUT/ {print $3; exit}')
         if [ "$pol" = "DROP" ]; then
             for r in "$@"; do
                 p=${r%/*}; pr=${r#*/}; p_colon=${p//-/:}
-                iptables -C INPUT -p "$pr" --dport "$p_colon" -j ACCEPT 2>/dev/null || \
-                    iptables -I INPUT 1 -p "$pr" --dport "$p_colon" -j ACCEPT 2>/dev/null
+                "$ipt_cmd" -C INPUT -p "$pr" --dport "$p_colon" -j ACCEPT 2>/dev/null || \
+                    "$ipt_cmd" -I INPUT 1 -p "$pr" --dport "$p_colon" -j ACCEPT 2>/dev/null
             done
-            ok "iptables(INPUT policy drop) 已放行: $*"
-            warn "iptables 规则重启后可能失效, 持久化: netfilter-persistent save 或 iptables-save > /etc/iptables/rules.v4"
+            ok "${ipt_cmd}(INPUT policy drop) 已放行: $*"
+            warn "${ipt_cmd} 规则重启后可能失效, 持久化: netfilter-persistent save 或 ${ipt_cmd}-save > ${ipt_save}"
             touched=1
         elif [ "$mode" = "1" ]; then
             for r in "$@"; do
                 p=${r%/*}; pr=${r#*/}; p_colon=${p//-/:}
-                iptables -C INPUT -p "$pr" --dport "$p_colon" -j ACCEPT 2>/dev/null || \
-                    iptables -I INPUT 2 -p "$pr" --dport "$p_colon" -j ACCEPT 2>/dev/null
+                "$ipt_cmd" -C INPUT -p "$pr" --dport "$p_colon" -j ACCEPT 2>/dev/null || \
+                    "$ipt_cmd" -I INPUT 2 -p "$pr" --dport "$p_colon" -j ACCEPT 2>/dev/null
             done
-            ok "iptables 已放行: $*"
+            ok "${ipt_cmd} 已放行: $*"
             touched=1
         fi
-    fi
+    done
 
-    [ "$touched" -eq 0 ] && info "本机未检测到会拦截入站的防火墙 (ufw/firewalld/nft/iptables 均放行)"
+    [ "$touched" -eq 0 ] && info "本机未检测到会拦截入站的防火墙 (ufw/firewalld/nft/iptables/ip6tables 均放行)"
     # 云厂商安全组是另一层, 脚本改不了, 必须提醒
     printf '  %s注意%s: 云厂商安全组(AWS/阿里云/腾讯云/Contabo 等)需在控制台单独放行, 脚本无法修改。\n' "$C_Y" "$C_N"
     return 0
@@ -409,6 +454,7 @@ clear_hy2_hop() {
     if need nft; then
         nft delete table inet sb_hy2_hop >/dev/null 2>&1 || true
         nft delete table ip sb_hy2_hop >/dev/null 2>&1 || true
+        nft delete table ip6 sb_hy2_hop >/dev/null 2>&1 || true
     fi
     local cmd
     for cmd in iptables ip6tables; do
@@ -430,7 +476,7 @@ apply_hy2_hop() { # apply_hy2_hop <start> <end> <target_port>
     (( s >= 1024 && e <= 65535 && s < e && hp > 0 )) || return 1
     clear_hy2_hop
 
-    # 1) 优先使用 nftables 独立表 (双栈 inet -> 回退 IPv4 ip)
+    # 1) 优先使用 nftables 独立表 (双栈 inet -> 回退独立 ip + ip6)
     if need nft && nft list ruleset >/dev/null 2>&1; then
         if nft -f - >/dev/null 2>&1 <<EOF
 table inet sb_hy2_hop {
@@ -453,6 +499,7 @@ EOF
             nft delete table inet sb_hy2_hop >/dev/null 2>&1 || true
         fi
 
+        local nft4=0 nft6=0
         if nft -f - >/dev/null 2>&1 <<EOF
 table ip sb_hy2_hop {
     chain prerouting {
@@ -467,34 +514,69 @@ table ip sb_hy2_hop {
 EOF
         then
             if nft list table ip sb_hy2_hop 2>/dev/null | grep -q "redirect to :${hp}"; then
-                HOP_BACKEND="nftables(ip)"
-                return 0
+                nft4=1
+            else
+                nft delete table ip sb_hy2_hop >/dev/null 2>&1 || true
             fi
-            nft delete table ip sb_hy2_hop >/dev/null 2>&1 || true
+        fi
+
+        if nft -f - >/dev/null 2>&1 <<EOF
+table ip6 sb_hy2_hop {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        udp dport ${s}-${e} counter redirect to :${hp}
+    }
+    chain output {
+        type nat hook output priority -100; policy accept;
+        ip6 daddr ::1 udp dport ${s}-${e} counter redirect to :${hp}
+    }
+}
+EOF
+        then
+            if nft list table ip6 sb_hy2_hop 2>/dev/null | grep -q "redirect to :${hp}"; then
+                nft6=1
+            else
+                nft delete table ip6 sb_hy2_hop >/dev/null 2>&1 || true
+            fi
+        fi
+
+        if [ "$nft4" -eq 1 ] && [ "$nft6" -eq 1 ]; then
+            HOP_BACKEND="nftables(ip+ip6)"; return 0
+        elif [ "$nft4" -eq 1 ]; then
+            HOP_BACKEND="nftables(ip)"; return 0
+        elif [ "$nft6" -eq 1 ]; then
+            HOP_BACKEND="nftables(ip6)"; return 0
         fi
     fi
 
-    # 2) 回退 iptables / ip6tables 独立链
+    # 2) 回退 iptables / ip6tables 独立链 (IPv4 与 IPv6 各自独立尝试, 兼容纯 IPv6 VPS)
+    local ipt4=0 ipt6=0
     if need iptables && iptables -t nat -L >/dev/null 2>&1; then
         if iptables -t nat -N SB_HY2_HOP >/dev/null 2>&1 && \
            iptables -t nat -A SB_HY2_HOP -p udp --dport "${s}:${e}" -j REDIRECT --to-ports "$hp" >/dev/null 2>&1 && \
            iptables -t nat -I PREROUTING 1 -j SB_HY2_HOP >/dev/null 2>&1; then
             iptables -t nat -I OUTPUT 1 -d 127.0.0.1/32 -j SB_HY2_HOP >/dev/null 2>&1 || true
-            if need ip6tables && ip6tables -t nat -L >/dev/null 2>&1; then
-                if ip6tables -t nat -N SB_HY2_HOP >/dev/null 2>&1 && \
-                   ip6tables -t nat -A SB_HY2_HOP -p udp --dport "${s}:${e}" -j REDIRECT --to-ports "$hp" >/dev/null 2>&1; then
-                    ip6tables -t nat -I PREROUTING 1 -j SB_HY2_HOP >/dev/null 2>&1 || true
-                    ip6tables -t nat -I OUTPUT 1 -d ::1/128 -j SB_HY2_HOP >/dev/null 2>&1 || true
-                fi
-            fi
-            if iptables -t nat -S SB_HY2_HOP 2>/dev/null | grep -q -- "--to-ports ${hp}"; then
-                HOP_BACKEND="iptables"
-                return 0
-            fi
+            iptables -t nat -S SB_HY2_HOP 2>/dev/null | grep -q -- "--to-ports ${hp}" && ipt4=1
         fi
-        clear_hy2_hop
+    fi
+    if need ip6tables && ip6tables -t nat -L >/dev/null 2>&1; then
+        if ip6tables -t nat -N SB_HY2_HOP >/dev/null 2>&1 && \
+           ip6tables -t nat -A SB_HY2_HOP -p udp --dport "${s}:${e}" -j REDIRECT --to-ports "$hp" >/dev/null 2>&1 && \
+           ip6tables -t nat -I PREROUTING 1 -j SB_HY2_HOP >/dev/null 2>&1; then
+            ip6tables -t nat -I OUTPUT 1 -d ::1/128 -j SB_HY2_HOP >/dev/null 2>&1 || true
+            ip6tables -t nat -S SB_HY2_HOP 2>/dev/null | grep -q -- "--to-ports ${hp}" && ipt6=1
+        fi
     fi
 
+    if [ "$ipt4" -eq 1 ] && [ "$ipt6" -eq 1 ]; then
+        HOP_BACKEND="iptables+ip6tables"; return 0
+    elif [ "$ipt4" -eq 1 ]; then
+        HOP_BACKEND="iptables"; return 0
+    elif [ "$ipt6" -eq 1 ]; then
+        HOP_BACKEND="ip6tables"; return 0
+    fi
+
+    clear_hy2_hop
     return 1
 }
 
@@ -503,11 +585,23 @@ hy2_hop_active() { # 检查内核里是否真的存在 Hy2 端口跳跃规则
     [ -n "$hp" ] || return 1
     if need nft; then
         nft list table inet sb_hy2_hop 2>/dev/null | grep -q "redirect to :${hp}" && { printf 'nftables(inet)'; return 0; }
-        nft list table ip sb_hy2_hop 2>/dev/null | grep -q "redirect to :${hp}" && { printf 'nftables(ip)'; return 0; }
+        local n4=0 n6=0
+        nft list table ip sb_hy2_hop 2>/dev/null | grep -q "redirect to :${hp}" && n4=1
+        nft list table ip6 sb_hy2_hop 2>/dev/null | grep -q "redirect to :${hp}" && n6=1
+        [ "$n4" -eq 1 ] && [ "$n6" -eq 1 ] && { printf 'nftables(ip+ip6)'; return 0; }
+        [ "$n4" -eq 1 ] && { printf 'nftables(ip)'; return 0; }
+        [ "$n6" -eq 1 ] && { printf 'nftables(ip6)'; return 0; }
     fi
+    local i4=0 i6=0
     if need iptables; then
-        iptables -t nat -S SB_HY2_HOP 2>/dev/null | grep -q -- "--to-ports ${hp}" && { printf 'iptables'; return 0; }
+        iptables -t nat -S SB_HY2_HOP 2>/dev/null | grep -q -- "--to-ports ${hp}" && i4=1
     fi
+    if need ip6tables; then
+        ip6tables -t nat -S SB_HY2_HOP 2>/dev/null | grep -q -- "--to-ports ${hp}" && i6=1
+    fi
+    [ "$i4" -eq 1 ] && [ "$i6" -eq 1 ] && { printf 'iptables+ip6tables'; return 0; }
+    [ "$i4" -eq 1 ] && { printf 'iptables'; return 0; }
+    [ "$i6" -eq 1 ] && { printf 'ip6tables'; return 0; }
     return 1
 }
 
@@ -526,14 +620,31 @@ sync_hy2_hop() { # 根据 meta.json 同步端口跳跃 NAT 规则
 
 # ------------------------------ 端口可达性自检 ------------------------------
 # 判断"本机在看/本机可连/外部可连", 把"配置错/防火墙拦/上游拦"三种情况区分开
-public_ipv4() {
-    local ip
-    ip=$(curl -4 -fsm 5 https://api.ipify.org 2>/dev/null || curl -4 -fsm 5 https://ip.sb 2>/dev/null)
-    printf '%s' "$ip"
+public_ipv4() { get_public_ipv4 2>/dev/null || true; }
+public_ipv6() { get_public_ipv6 2>/dev/null || true; }
+
+tcp_probe() { # tcp_probe <host> <port> [timeout_sec] (同时兼容 IPv4 与 IPv6)
+    local host; host=$(ip_raw "$1")
+    local port=$2 sec=${3:-3}
+    if need python3; then
+        python3 -c '
+import socket, sys
+h, p, t = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+af = socket.AF_INET6 if ":" in h else socket.AF_INET
+s = socket.socket(af, socket.SOCK_STREAM)
+s.settimeout(t)
+try:
+    s.connect((h, p))
+finally:
+    s.close()
+' "$host" "$port" "$sec" >/dev/null 2>&1
+    else
+        timeout "$sec" bash -c "echo > /dev/tcp/$host/$port" 2>/dev/null
+    fi
 }
 
-port_reachable() { # port_reachable <port> <tcp|udp>
-    local p=$1 pr=$2
+port_reachable() { # port_reachable <port> <tcp|udp> [pub4] [pub6]
+    local p=$1 pr=$2 pub4=${3:-} pub6=${4:-}
     # 1) 本机是否在监听
     local listening=0
     if need ss; then
@@ -545,19 +656,24 @@ port_reachable() { # port_reachable <port> <tcp|udp>
     fi
     [ "$listening" -eq 1 ] || { printf 'notlistening'; return; }
     [ "$pr" = udp ] && { printf 'ok'; return; }   # UDP 无法用 TCP 探测, 监听即可
-    # 2) 本机回环连通
-    timeout 3 bash -c "echo > /dev/tcp/127.0.0.1/$p" 2>/dev/null || { printf 'localblocked'; return; }
+    # 2) 本机回环连通 (IPv4 127.0.0.1 或 IPv6 ::1)
+    tcp_probe 127.0.0.1 "$p" 3 || tcp_probe "::1" "$p" 3 || { printf 'localblocked'; return; }
     # 3) 用本机公网 IP 自连(能测出仅本机可达的 NAT 情况)
-    local pub tgt
-    pub=$(public_ipv4)
-    [ -n "$pub" ] && tgt=$pub || tgt=127.0.0.1
-    timeout 4 bash -c "echo > /dev/tcp/$tgt/$p" 2>/dev/null || { printf 'natonly'; return; }
+    if [ -n "$pub4" ]; then
+        tcp_probe "$pub4" "$p" 4 && { printf 'ok'; return; }
+        [ -n "$pub6" ] && tcp_probe "$pub6" "$p" 4 && { printf 'ok'; return; }
+        printf 'natonly'; return
+    elif [ -n "$pub6" ]; then
+        tcp_probe "$pub6" "$p" 4 && { printf 'ok'; return; }
+        printf 'natonly'; return
+    fi
     printf 'ok'
 }
 
 check_ports_report() { # check_ports_report <base> <subp>
-    local base=$1 subp=$2 r res bad=0 pub pname
+    local base=$1 subp=$2 r res bad=0 pub pub6 pname
     pub=$(public_ipv4)
+    pub6=$(public_ipv6)
     line
     title "  端口自检"
     line
@@ -582,7 +698,7 @@ check_ports_report() { # check_ports_report <base> <subp>
             *) noskip=1 ;;
         esac
         [ "$noskip" -eq 0 ] && continue
-        res=$(port_reachable "${rp%/*}" "${rp#*/}")
+        res=$(port_reachable "${rp%/*}" "${rp#*/}" "$pub" "$pub6")
         case "$res" in
             ok)           printf '  %-7s %-5s %-10s %-8s %s\n' "${rp%/*}" "${rp#*/}" "$pname" "监听中" "${C_G}正常${C_N}" ;;
             notlistening) printf '  %-7s %-5s %-10s %-8s %s\n' "${rp%/*}" "${rp#*/}" "$pname" "未监听" "${C_R}异常${C_N}"; bad=1 ;;
@@ -655,10 +771,21 @@ check_ports_report() { # check_ports_report <base> <subp>
         printf '    省事做法: 直接放行 TCP %s-%s 与 UDP %s-%s 整段\n' "$base" "$((base+7))" "$base" "$((base+7))"
     fi
     printf '    别忘了保留 TCP 22 (SSH), 否则会把自己锁在外面\n'
+    [ -n "$pub6" ] && printf '    IPv6 机器请在安全组中同时放行 IPv6 源地址 (::/0)\n'
 
     printf '\n  %s本机侧正常 ≠ 外部能连%s。从另一台机器验证:\n' "$C_Y" "$C_N"
-    printf '    curl -m 5 http://%s:%s/     (订阅端口, 返回 404 正常; 超时=被拦)\n' "${pub:-你的公网IP}" "$subp"
-    printf '    nc -vz %s %s\n' "${pub:-你的公网IP}" "$base"
+    if [ -n "$pub" ]; then
+        printf '    curl -4 -m 5 http://%s:%s/          (IPv4 订阅端口, 返回 404 正常; 超时=被拦)\n' "$pub" "$subp"
+        printf '    nc -4 -vz %s %s\n' "$pub" "$base"
+    fi
+    if [ -n "$pub6" ]; then
+        printf '    curl -6 -g -m 5 "http://[%s]:%s/"    (IPv6 订阅端口, 返回 404 正常; 超时=被拦)\n' "$pub6" "$subp"
+        printf '    nc -6 -vz %s %s\n' "$pub6" "$base"
+    fi
+    if [ -z "$pub" ] && [ -z "$pub6" ]; then
+        printf '    curl -m 5 http://<你的公网IP>:%s/     (订阅端口, 返回 404 正常; 超时=被拦)\n' "$subp"
+        printf '    nc -vz <你的公网IP> %s\n' "$base"
+    fi
     printf '  若外部超时而本机正常, 拦截在云厂商安全组或上游机房, 需在控制台放行或开工单。\n'
 }
 
@@ -1032,22 +1159,52 @@ argo_domain() {
 
 sub_dir_of() { printf '%s/%s' "$SUB_DIR" "$(meta_get .sub.token)"; }
 
-sub_exec() { printf 'python3 %s/subsrv.py %s %s 0.0.0.0 %s' "$WORK_DIR" "$(meta_get .sub.token)" "$(meta_get .sub.port)" "$SUB_DIR"; }
+sub_exec() { printf 'python3 %s/subsrv.py %s %s :: %s' "$WORK_DIR" "$(meta_get .sub.token)" "$(meta_get .sub.port)" "$SUB_DIR"; }
+
+meta_ips() { # 读取并规范化 meta 里的 ipv4 / ipv6 / ip_mode, 兼容旧版 meta.json
+    META_V4=$(ip_raw "$(meta_get .ipv4)")
+    META_V6=$(ip_raw "$(meta_get .ipv6)")
+    META_IP_MODE=$(meta_get .ip_mode)
+    [ -n "$META_IP_MODE" ] || META_IP_MODE="auto"
+    local legacy; legacy=$(ip_raw "$(meta_get .ip)")
+    if [ -z "$META_V4" ] && [ -z "$META_V6" ] && [ -n "$legacy" ]; then
+        if is_ipv6 "$legacy"; then META_V6=$legacy
+        else META_V4=$legacy; fi
+    fi
+}
 
 sub_urls() {
-    local ip p t
-    ip=$(meta_get .ip); p=$(meta_get .sub.port); t=$(meta_get .sub.token)
+    local p t h
+    p=$(meta_get .sub.port); t=$(meta_get .sub.token)
     [ -n "$p" ] && [ "$p" != "0" ] || return 0
-    printf 'http://%s:%s/%s/' "$ip" "$p" "$t"
+    meta_ips
+    if [ "$META_IP_MODE" = "v6" ] && [ -n "$META_V6" ]; then h=$META_V6
+    elif [ -n "$META_V4" ]; then h=$META_V4
+    elif [ -n "$META_V6" ]; then h=$META_V6
+    else h=$(ip_raw "$(meta_get .ip)"); fi
+    [ -n "$h" ] || h="127.0.0.1"
+    printf 'http://%s:%s/%s/' "$(ip_url "$h")" "$p" "$t"
+}
+
+sub_urls_v6() {
+    local p t
+    p=$(meta_get .sub.port); t=$(meta_get .sub.token)
+    [ -n "$p" ] && [ "$p" != "0" ] || return 0
+    meta_ips
+    [ -n "$META_V6" ] || return 0
+    # 仅在主地址不是 IPv6 时单独输出第二条 IPv6 订阅地址
+    if [ "$META_IP_MODE" = "v6" ] || [ -z "$META_V4" ]; then return 0; fi
+    printf 'http://%s:%s/%s/' "$(ip_url "$META_V6")" "$p" "$t"
 }
 
 uri_encode() { jq -rn --arg v "$1" '$v|@uri'; }
 
 build_client_configs() {
     [ -f "$META" ] || return 0
-    local ip isp uuid sni rp hp tp ap sp trp vp rsid rpub csha d
+    local isp uuid sni rp hp tp ap sp trp vp rsid rpub csha d
     local hy_pw hy_obfs hy_obfs_pw hy_hs hy_he hy_hi hy_qs
-    ip=$(meta_get .ip); isp=$(meta_get .isp); uuid=$(meta_get .uuid)
+    local tuic_pw anytls_pw ss_pw ss_b64 trojan_pw
+    isp=$(meta_get .isp); uuid=$(meta_get .uuid)
     sni=$(meta_get .reality.sni); rp=$(meta_get .reality.port); rsid=$(meta_get .reality.short_id)
     rpub=$(meta_get .reality.public_key); csha=$(meta_get .cert_sha256)
     hp=$(meta_get .hy2.port); tp=$(meta_get .tuic.port); ap=$(meta_get .anytls.port)
@@ -1055,11 +1212,40 @@ build_client_configs() {
     hy_pw=$(meta_get .hy2.password)
     hy_obfs=$(meta_get .hy2.obfs); hy_obfs_pw=$(meta_get .hy2.obfs_password)
     hy_hs=$(meta_get .hy2.hop_start); hy_he=$(meta_get .hy2.hop_end); hy_hi=$(meta_get .hy2.hop_interval)
+    tuic_pw=$(meta_get .tuic.password); anytls_pw=$(meta_get .anytls.password)
+    ss_pw=$(meta_get .ss2022.password); trojan_pw=$(meta_get .trojan.password)
     [[ "$hy_hs" =~ ^[0-9]+$ ]] || hy_hs=0
     [[ "$hy_he" =~ ^[0-9]+$ ]] || hy_he=0
     [[ "$hy_hi" =~ ^[0-9]+$ ]] && (( hy_hi >= 5 )) || hy_hi=30
     [ -n "$isp" ] || isp=node
     [ -n "$sni" ] || sni=$DEFAULT_SNI
+
+    # 解析生效的节点入口列表 (raw_ip|name_suffix)
+    meta_ips
+    local endpoints=()
+    case "$META_IP_MODE" in
+        v4)
+            if [ -n "$META_V4" ]; then endpoints=("${META_V4}|")
+            elif [ -n "$META_V6" ]; then endpoints=("${META_V6}|")
+            else endpoints=("127.0.0.1|"); fi ;;
+        v6)
+            if [ -n "$META_V6" ]; then endpoints=("${META_V6}|")
+            elif [ -n "$META_V4" ]; then endpoints=("${META_V4}|")
+            else endpoints=("127.0.0.1|"); fi ;;
+        *)
+            if [ -n "$META_V4" ] && [ -n "$META_V6" ]; then
+                endpoints=("${META_V4}|" "${META_V6}|-v6")
+            elif [ -n "$META_V4" ]; then
+                endpoints=("${META_V4}|")
+            elif [ -n "$META_V6" ]; then
+                endpoints=("${META_V6}|")
+            else
+                endpoints=("127.0.0.1|")
+            fi ;;
+    esac
+
+    ss_b64=$(printf '2022-blake3-aes-128-gcm:%s' "$ss_pw" | base64 -w0 2>/dev/null || printf '2022-blake3-aes-128-gcm:%s' "$ss_pw" | base64 | tr -d '\n')
+
     d=$(sub_dir_of)
     mkdir -p "$d"; chmod 755 "$SUB_DIR" "$d"; : >"${d}/v2ray"
     # 清理遗留的旧订阅目录(重装/重置订阅路径后)
@@ -1069,33 +1255,38 @@ build_client_configs() {
         [ "$(cd "$oldd" && pwd)" = "$(cd "$d" && pwd)" ] || rm -rf "$oldd"
     done
 
-    proto_on reality && printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&headerType=none#%s-reality\n' \
-        "$uuid" "$ip" "$rp" "$sni" "$rpub" "$rsid" "$isp" >>"${d}/v2ray"
+    local ep h_raw h_url sfx
+    for ep in "${endpoints[@]}"; do
+        h_raw=${ep%%|*}; sfx=${ep#*|}
+        h_url=$(ip_url "$h_raw")
 
-    if proto_on hy2; then
-        hy_qs="sni=www.bing.com&alpn=h3&insecure=1&pinSHA256=${csha}"
-        if [ -n "$hy_obfs" ] && [ -n "$hy_obfs_pw" ]; then
-            hy_qs="${hy_qs}&obfs=$(uri_encode "$hy_obfs")&obfs-password=$(uri_encode "$hy_obfs_pw")"
+        proto_on reality && printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&headerType=none#%s%s-reality\n' \
+            "$uuid" "$h_url" "$rp" "$sni" "$rpub" "$rsid" "$isp" "$sfx" >>"${d}/v2ray"
+
+        if proto_on hy2; then
+            hy_qs="sni=www.bing.com&alpn=h3&insecure=1&pinSHA256=${csha}"
+            if [ -n "$hy_obfs" ] && [ -n "$hy_obfs_pw" ]; then
+                hy_qs="${hy_qs}&obfs=$(uri_encode "$hy_obfs")&obfs-password=$(uri_encode "$hy_obfs_pw")"
+            fi
+            if (( hy_hs > 0 && hy_he > hy_hs )); then
+                hy_qs="${hy_qs}&mport=${hy_hs}-${hy_he}"
+            fi
+            printf 'hysteria2://%s@%s:%s/?%s#%s%s-hy2\n' \
+                "$(uri_encode "$hy_pw")" "$h_url" "$hp" "$hy_qs" "$isp" "$sfx" >>"${d}/v2ray"
         fi
-        if (( hy_hs > 0 && hy_he > hy_hs )); then
-            hy_qs="${hy_qs}&mport=${hy_hs}-${hy_he}"
-        fi
-        printf 'hysteria2://%s@%s:%s/?%s#%s-hy2\n' \
-            "$(uri_encode "$hy_pw")" "$ip" "$hp" "$hy_qs" "$isp" >>"${d}/v2ray"
-    fi
 
-    proto_on tuic && printf 'tuic://%s:%s@%s:%s?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=www.bing.com&allow_insecure=1#%s-tuic\n' \
-        "$uuid" "$(meta_get .tuic.password)" "$ip" "$tp" "$isp" >>"${d}/v2ray"
+        proto_on tuic && printf 'tuic://%s:%s@%s:%s?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=www.bing.com&allow_insecure=1#%s%s-tuic\n' \
+            "$uuid" "$tuic_pw" "$h_url" "$tp" "$isp" "$sfx" >>"${d}/v2ray"
 
-    proto_on anytls && printf 'anytls://%s@%s:%s/?sni=www.bing.com&insecure=1&fp=chrome#%s-anytls\n' \
-        "$(meta_get .anytls.password)" "$ip" "$ap" "$isp" >>"${d}/v2ray"
+        proto_on anytls && printf 'anytls://%s@%s:%s/?sni=www.bing.com&insecure=1&fp=chrome#%s%s-anytls\n' \
+            "$anytls_pw" "$h_url" "$ap" "$isp" "$sfx" >>"${d}/v2ray"
 
-    proto_on ss2022 && printf 'ss://%s@%s:%s#%s-ss2022\n' \
-        "$(printf '2022-blake3-aes-128-gcm:%s' "$(meta_get .ss2022.password)" | base64 -w0 2>/dev/null || printf '2022-blake3-aes-128-gcm:%s' "$(meta_get .ss2022.password)" | base64 | tr -d '\n')" \
-        "$ip" "$sp" "$isp" >>"${d}/v2ray"
+        proto_on ss2022 && printf 'ss://%s@%s:%s#%s%s-ss2022\n' \
+            "$ss_b64" "$h_url" "$sp" "$isp" "$sfx" >>"${d}/v2ray"
 
-    proto_on trojan && printf 'trojan://%s@%s:%s?security=tls&sni=www.bing.com&allowInsecure=1&type=tcp#%s-trojan\n' \
-        "$(meta_get .trojan.password)" "$ip" "$trp" "$isp" >>"${d}/v2ray"
+        proto_on trojan && printf 'trojan://%s@%s:%s?security=tls&sni=www.bing.com&allowInsecure=1&type=tcp#%s%s-trojan\n' \
+            "$trojan_pw" "$h_url" "$trp" "$isp" "$sfx" >>"${d}/v2ray"
+    done
 
     local ad=""
     if proto_on vmess; then
@@ -1121,10 +1312,12 @@ mode: rule
 log-level: info
 proxies:
 EOF
-        proto_on reality && cat <<EOF
-  - name: "${isp}-reality"
+        for ep in "${endpoints[@]}"; do
+            h_raw=${ep%%|*}; sfx=${ep#*|}
+            proto_on reality && cat <<EOF
+  - name: "${isp}${sfx}-reality"
     type: vless
-    server: ${ip}
+    server: "${h_raw}"
     port: ${rp}
     uuid: ${uuid}
     network: tcp
@@ -1137,34 +1330,34 @@ EOF
       public-key: ${rpub}
       short-id: ${rsid}
 EOF
-        if proto_on hy2; then
-            cat <<EOF
-  - name: "${isp}-hy2"
+            if proto_on hy2; then
+                cat <<EOF
+  - name: "${isp}${sfx}-hy2"
     type: hysteria2
-    server: ${ip}
+    server: "${h_raw}"
     port: ${hp}
 EOF
-            if (( hy_hs > 0 && hy_he > hy_hs )); then
-                printf '    ports: "%s-%s"\n    hop-interval: %s\n' "$hy_hs" "$hy_he" "$hy_hi"
-            fi
-            printf '    password: %s\n' "$(printf '%s' "$hy_pw" | jq -Rs .)"
-            if [ -n "$hy_obfs" ] && [ -n "$hy_obfs_pw" ]; then
-                printf '    obfs: %s\n    obfs-password: %s\n' "$hy_obfs" "$(printf '%s' "$hy_obfs_pw" | jq -Rs .)"
-            fi
-            cat <<EOF
+                if (( hy_hs > 0 && hy_he > hy_hs )); then
+                    printf '    ports: "%s-%s"\n    hop-interval: %s\n' "$hy_hs" "$hy_he" "$hy_hi"
+                fi
+                printf '    password: %s\n' "$(printf '%s' "$hy_pw" | jq -Rs .)"
+                if [ -n "$hy_obfs" ] && [ -n "$hy_obfs_pw" ]; then
+                    printf '    obfs: %s\n    obfs-password: %s\n' "$hy_obfs" "$(printf '%s' "$hy_obfs_pw" | jq -Rs .)"
+                fi
+                cat <<EOF
     sni: www.bing.com
     skip-cert-verify: true
     alpn:
       - h3
 EOF
-        fi
-        proto_on tuic && cat <<EOF
-  - name: "${isp}-tuic"
+            fi
+            proto_on tuic && cat <<EOF
+  - name: "${isp}${sfx}-tuic"
     type: tuic
-    server: ${ip}
+    server: "${h_raw}"
     port: ${tp}
     uuid: ${uuid}
-    password: $(meta_get .tuic.password)
+    password: ${tuic_pw}
     sni: www.bing.com
     alpn:
       - h3
@@ -1172,40 +1365,41 @@ EOF
     congestion-controller: bbr
     udp-relay-mode: native
 EOF
-        proto_on anytls && cat <<EOF
-  - name: "${isp}-anytls"
+            proto_on anytls && cat <<EOF
+  - name: "${isp}${sfx}-anytls"
     type: anytls
-    server: ${ip}
+    server: "${h_raw}"
     port: ${ap}
-    password: $(meta_get .anytls.password)
+    password: ${anytls_pw}
     sni: www.bing.com
     skip-cert-verify: true
     client-fingerprint: chrome
 EOF
-        proto_on ss2022 && cat <<EOF
-  - name: "${isp}-ss2022"
+            proto_on ss2022 && cat <<EOF
+  - name: "${isp}${sfx}-ss2022"
     type: ss
-    server: ${ip}
+    server: "${h_raw}"
     port: ${sp}
     cipher: 2022-blake3-aes-128-gcm
-    password: "$(meta_get .ss2022.password)"
+    password: "${ss_pw}"
     udp: true
 EOF
-        proto_on trojan && cat <<EOF
-  - name: "${isp}-trojan"
+            proto_on trojan && cat <<EOF
+  - name: "${isp}${sfx}-trojan"
     type: trojan
-    server: ${ip}
+    server: "${h_raw}"
     port: ${trp}
-    password: $(meta_get .trojan.password)
+    password: ${trojan_pw}
     sni: www.bing.com
     skip-cert-verify: true
     udp: true
 EOF
+        done
         if proto_on vmess && [ -n "$ad" ]; then
             cat <<EOF
   - name: "${isp}-argo"
     type: vmess
-    server: $(meta_get .cfip)
+    server: "$(meta_get .cfip)"
     port: $(meta_get .cfport)
     uuid: ${uuid}
     alterId: 0
@@ -1221,12 +1415,15 @@ EOF
 EOF
         fi
         printf 'proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n'
-        proto_on reality && printf '      - "%s-reality"\n' "$isp"
-        proto_on hy2     && printf '      - "%s-hy2"\n' "$isp"
-        proto_on tuic    && printf '      - "%s-tuic"\n' "$isp"
-        proto_on anytls  && printf '      - "%s-anytls"\n' "$isp"
-        proto_on ss2022  && printf '      - "%s-ss2022"\n' "$isp"
-        proto_on trojan  && printf '      - "%s-trojan"\n' "$isp"
+        for ep in "${endpoints[@]}"; do
+            sfx=${ep#*|}
+            proto_on reality && printf '      - "%s%s-reality"\n' "$isp" "$sfx"
+            proto_on hy2     && printf '      - "%s%s-hy2"\n' "$isp" "$sfx"
+            proto_on tuic    && printf '      - "%s%s-tuic"\n' "$isp" "$sfx"
+            proto_on anytls  && printf '      - "%s%s-anytls"\n' "$isp" "$sfx"
+            proto_on ss2022  && printf '      - "%s%s-ss2022"\n' "$isp" "$sfx"
+            proto_on trojan  && printf '      - "%s%s-trojan"\n' "$isp" "$sfx"
+        done
         [ -n "$ad" ] && proto_on vmess && printf '      - "%s-argo"\n' "$isp"
         printf '      - DIRECT\nrules:\n  - MATCH,Proxy\n'
     } >"${d}/clash.yaml"
@@ -1236,49 +1433,52 @@ EOF
         echo '['
         local first=1 obj
         emit() { [ "$first" -eq 1 ] || printf ',\n'; first=0; printf '%s' "$1"; }
-        if proto_on reality; then
-            obj=$(jq -cn --arg s "$ip" --argjson p "${rp:-0}" --arg u "$uuid" --arg sni "$sni" --arg pbk "$rpub" --arg sid "$rsid" \
-              '{type:"vless",tag:"proxy-reality",server:$s,server_port:$p,uuid:$u,flow:"xtls-rprx-vision",
-                tls:{enabled:true,server_name:$sni,utls:{enabled:true,fingerprint:"chrome"},
-                     reality:{enabled:true,public_key:$pbk,short_id:$sid}}}')
-            emit "$obj"
-        fi
-        if proto_on hy2; then
-            obj=$(jq -cn --arg s "$ip" --argjson p "${hp:-0}" --arg pw "$hy_pw" \
-              --arg obfs "$hy_obfs" --arg obfspw "$hy_obfs_pw" \
-              --argjson hs "${hy_hs:-0}" --argjson he "${hy_he:-0}" --argjson hi "${hy_hi:-30}" \
-              '({type:"hysteria2",tag:"proxy-hy2",server:$s,password:$pw,
-                 tls:{enabled:true,server_name:"www.bing.com",alpn:["h3"],insecure:true}}
-                + (if $hs > 0 and $he > $hs then {server_ports:["\($hs):\($he)"], hop_interval:"\($hi)s"}
-                   else {server_port:$p} end)
-                + (if $obfs != "" and $obfspw != "" then {obfs:{type:$obfs, password:$obfspw}}
-                   else {} end))')
-            emit "$obj"
-        fi
-        if proto_on tuic; then
-            obj=$(jq -cn --arg s "$ip" --argjson p "${tp:-0}" --arg u "$uuid" --arg pw "$(meta_get .tuic.password)" \
-              '{type:"tuic",tag:"proxy-tuic",server:$s,server_port:$p,uuid:$u,password:$pw,
-                congestion_control:"bbr",udp_relay_mode:"native",
-                tls:{enabled:true,server_name:"www.bing.com",alpn:["h3"],insecure:true}}')
-            emit "$obj"
-        fi
-        if proto_on anytls; then
-            obj=$(jq -cn --arg s "$ip" --argjson p "${ap:-0}" --arg pw "$(meta_get .anytls.password)" \
-              '{type:"anytls",tag:"proxy-anytls",server:$s,server_port:$p,password:$pw,
-                tls:{enabled:true,server_name:"www.bing.com",utls:{enabled:true,fingerprint:"chrome"},insecure:true}}')
-            emit "$obj"
-        fi
-        if proto_on ss2022; then
-            obj=$(jq -cn --arg s "$ip" --argjson p "${sp:-0}" --arg pw "$(meta_get .ss2022.password)" \
-              '{type:"shadowsocks",tag:"proxy-ss2022",server:$s,server_port:$p,method:"2022-blake3-aes-128-gcm",password:$pw}')
-            emit "$obj"
-        fi
-        if proto_on trojan; then
-            obj=$(jq -cn --arg s "$ip" --argjson p "${trp:-0}" --arg pw "$(meta_get .trojan.password)" \
-              '{type:"trojan",tag:"proxy-trojan",server:$s,server_port:$p,password:$pw,
-                tls:{enabled:true,server_name:"www.bing.com",insecure:true}}')
-            emit "$obj"
-        fi
+        for ep in "${endpoints[@]}"; do
+            h_raw=${ep%%|*}; sfx=${ep#*|}
+            if proto_on reality; then
+                obj=$(jq -cn --arg tag "proxy${sfx}-reality" --arg s "$h_raw" --argjson p "${rp:-0}" --arg u "$uuid" --arg sni "$sni" --arg pbk "$rpub" --arg sid "$rsid" \
+                  '{type:"vless",tag:$tag,server:$s,server_port:$p,uuid:$u,flow:"xtls-rprx-vision",
+                    tls:{enabled:true,server_name:$sni,utls:{enabled:true,fingerprint:"chrome"},
+                         reality:{enabled:true,public_key:$pbk,short_id:$sid}}}')
+                emit "$obj"
+            fi
+            if proto_on hy2; then
+                obj=$(jq -cn --arg tag "proxy${sfx}-hy2" --arg s "$h_raw" --argjson p "${hp:-0}" --arg pw "$hy_pw" \
+                  --arg obfs "$hy_obfs" --arg obfspw "$hy_obfs_pw" \
+                  --argjson hs "${hy_hs:-0}" --argjson he "${hy_he:-0}" --argjson hi "${hy_hi:-30}" \
+                  '({type:"hysteria2",tag:$tag,server:$s,password:$pw,
+                     tls:{enabled:true,server_name:"www.bing.com",alpn:["h3"],insecure:true}}
+                    + (if $hs > 0 and $he > $hs then {server_ports:["\($hs):\($he)"], hop_interval:"\($hi)s"}
+                       else {server_port:$p} end)
+                    + (if $obfs != "" and $obfspw != "" then {obfs:{type:$obfs, password:$obfspw}}
+                       else {} end))')
+                emit "$obj"
+            fi
+            if proto_on tuic; then
+                obj=$(jq -cn --arg tag "proxy${sfx}-tuic" --arg s "$h_raw" --argjson p "${tp:-0}" --arg u "$uuid" --arg pw "$tuic_pw" \
+                  '{type:"tuic",tag:$tag,server:$s,server_port:$p,uuid:$u,password:$pw,
+                    congestion_control:"bbr",udp_relay_mode:"native",
+                    tls:{enabled:true,server_name:"www.bing.com",alpn:["h3"],insecure:true}}')
+                emit "$obj"
+            fi
+            if proto_on anytls; then
+                obj=$(jq -cn --arg tag "proxy${sfx}-anytls" --arg s "$h_raw" --argjson p "${ap:-0}" --arg pw "$anytls_pw" \
+                  '{type:"anytls",tag:$tag,server:$s,server_port:$p,password:$pw,
+                    tls:{enabled:true,server_name:"www.bing.com",utls:{enabled:true,fingerprint:"chrome"},insecure:true}}')
+                emit "$obj"
+            fi
+            if proto_on ss2022; then
+                obj=$(jq -cn --arg tag "proxy${sfx}-ss2022" --arg s "$h_raw" --argjson p "${sp:-0}" --arg pw "$ss_pw" \
+                  '{type:"shadowsocks",tag:$tag,server:$s,server_port:$p,method:"2022-blake3-aes-128-gcm",password:$pw}')
+                emit "$obj"
+            fi
+            if proto_on trojan; then
+                obj=$(jq -cn --arg tag "proxy${sfx}-trojan" --arg s "$h_raw" --argjson p "${trp:-0}" --arg pw "$trojan_pw" \
+                  '{type:"trojan",tag:$tag,server:$s,server_port:$p,password:$pw,
+                    tls:{enabled:true,server_name:"www.bing.com",insecure:true}}')
+                emit "$obj"
+            fi
+        done
         if proto_on vmess && [ -n "$ad" ]; then
             obj=$(jq -cn --arg s "$(meta_get .cfip)" --argjson p "$(meta_get .cfport)" --arg u "$uuid" --arg ad "$ad" \
               '{type:"vmess",tag:"proxy-argo",server:$s,server_port:$p,uuid:$u,
@@ -1296,6 +1496,10 @@ EOF
           route:{ final:(.[0].tag) } }' "${d}/proxies.json" >"${d}/singbox.json" 2>/dev/null || {
         warn "sing-box 客户端配置生成失败(可能无节点)"; rm -f "${d}/singbox.json"; }
 
+    local ip_title="${META_V4:-${META_V6:-$(ip_raw "$(meta_get .ip)")}}"
+    if [ -n "$META_V4" ] && [ -n "$META_V6" ]; then
+        ip_title="${META_V4} / ${META_V6}"
+    fi
     cat >"${d}/index.html" <<EOF
 <!doctype html><html><head><meta charset="utf-8"><title>$(meta_get .isp) sing-box</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1303,7 +1507,7 @@ EOF
 h2{font-size:19px}a{display:block;padding:10px 0;color:#0a58ca;text-decoration:none;border-bottom:1px solid #eee}
 pre{background:#f6f8fa;padding:12px;border-radius:8px;overflow:auto;font-size:12px;line-height:1.6}</style>
 </head><body>
-<h2>$(meta_get .isp) &middot; $(meta_get .ip)</h2>
+<h2>$(meta_get .isp) &middot; ${ip_title}</h2>
 <a href="sub">v2rayN / NekoBox / Shadowrocket / Loon (base64)</a>
 <a href="clash.yaml">Clash.Meta / Mihomo (yaml)</a>
 <a href="singbox.json">sing-box 客户端 (json)</a>
@@ -1317,14 +1521,24 @@ EOF
 # ------------------------------ 信息展示 ------------------------------
 show_info() {
     [ -f "$META" ] || { err "尚未安装, 请先安装 (sb -i)"; return 1; }
-    local d; d=$(sub_dir_of)
+    local d u6; d=$(sub_dir_of)
     build_client_configs >/dev/null 2>&1
+    meta_ips
     line
     title "  sing-box  $(meta_get .version)   状态: $(svc sing-box status)"
     line
-    printf '  IP   : %s  (%s)\n' "$(meta_get .ip)" "$(meta_get .isp)"
+    if [ -n "$META_V4" ] && [ -n "$META_V6" ]; then
+        printf '  IPv4 : %s  (%s)\n' "$META_V4" "$(meta_get .isp)"
+        printf '  IPv6 : %s  (模式: %s)\n' "$META_V6" "$META_IP_MODE"
+    elif [ -n "$META_V6" ]; then
+        printf '  IPv6 : %s  (%s)\n' "$META_V6" "$(meta_get .isp)"
+    else
+        printf '  IP   : %s  (%s)\n' "${META_V4:-$(meta_get .ip)}" "$(meta_get .isp)"
+    fi
     printf '  配置 : %s\n' "$CONF"
     printf '  订阅 : %s\n' "$(sub_urls)"
+    u6=$(sub_urls_v6)
+    [ -n "$u6" ] && printf '  订阅6: %s\n' "$u6"
     if proto_on hy2; then
         local hy_obfs hy_hs hy_he hy_hi hy_hp hop_desc
         hy_obfs=$(meta_get .hy2.obfs); hy_hp=$(meta_get .hy2.port)
@@ -1648,7 +1862,7 @@ do_install() {
     info "系统: ${OS_ID}  初始化: ${INIT}  架构: ${ARCH}${LIBC}"
 
     # 重装前先停掉旧实例, 否则旧进程继续占端口导致端口探测误判
-    local KEEP_ENABLED="" OLD_BASE="" OLD_SUB="" KEEP_TOKEN=""
+    local KEEP_ENABLED="" OLD_BASE="" OLD_SUB="" KEEP_TOKEN="" OLD_IP_MODE=""
     local OLD_HY2_HAS_OBFS="false" OLD_HY2_OBFS="" OLD_HY2_OBFS_PW=""
     local OLD_HY2_HAS_HOP="false" OLD_HY2_HOP_START="0" OLD_HY2_HOP_END="0" OLD_HY2_HOP_INT="30"
     if [ -f "$META" ]; then
@@ -1657,6 +1871,7 @@ do_install() {
         OLD_BASE=$(jq -r '.reality.port // empty' "$META" 2>/dev/null)
         OLD_SUB=$(jq -r '.sub.port // empty' "$META" 2>/dev/null)
         KEEP_TOKEN=$(jq -r '.sub.token // empty' "$META" 2>/dev/null)
+        OLD_IP_MODE=$(jq -r '.ip_mode // empty' "$META" 2>/dev/null)
         OLD_HY2_HAS_OBFS=$(jq -r '(.hy2 // {} | has("obfs"))' "$META" 2>/dev/null)
         OLD_HY2_OBFS=$(jq -r '.hy2.obfs // empty' "$META" 2>/dev/null)
         OLD_HY2_OBFS_PW=$(jq -r '.hy2.obfs_password // empty' "$META" 2>/dev/null)
@@ -1749,12 +1964,27 @@ do_install() {
         read -r hy_hs hy_he <<< "$(pick_hop_range "$base")"
     fi
 
-    local ip isp uuid
-    ip=$(get_public_ip); isp=$(get_isp); uuid=${UUID:-$(new_uuid)}
-    ok "公网 IP: $ip  ($isp)"
+    local ipv4 ipv6 ip ip_mode isp uuid
+    ipv4=$(ip_raw "${IPV4:-$(get_public_ipv4 2>/dev/null || true)}")
+    ipv6=$(ip_raw "${IPV6:-$(get_public_ipv6 2>/dev/null || true)}")
+    ip_mode="${IP_MODE:-${OLD_IP_MODE:-auto}}"
+    case "$ip_mode" in auto|dual|v4|v6) ;; *) ip_mode="auto" ;; esac
+    if [ "$ip_mode" = "v6" ] && [ -n "$ipv6" ]; then ip=$ipv6
+    elif [ -n "$ipv4" ]; then ip=$ipv4
+    elif [ -n "$ipv6" ]; then ip=$ipv6
+    else ip="127.0.0.1"; fi
+    isp=$(get_isp); uuid=${UUID:-$(new_uuid)}
+    if [ -n "$ipv4" ] && [ -n "$ipv6" ]; then
+        ok "公网 IPv4: $ipv4   IPv6: $ipv6  ($isp, 模式: $ip_mode)"
+    elif [ -n "$ipv6" ]; then
+        ok "公网 IPv6: $ipv6  ($isp, 纯 IPv6)"
+    else
+        ok "公网 IP: $ip  ($isp)"
+    fi
 
     jq -n \
-      --arg ver "$VER" --arg ip "$ip" --arg isp "$isp" --arg uuid "$uuid" \
+      --arg ver "$VER" --arg ip "$ip" --arg ipv4 "$ipv4" --arg ipv6 "$ipv6" --arg ip_mode "$ip_mode" \
+      --arg isp "$isp" --arg uuid "$uuid" \
       --argjson b "$base" --argjson subp "$subp" \
       --arg rk "$RK_PRIV" --arg rpub "$RK_PUB" --arg rsid "$RK_SID" \
       --arg hy "$(gen_secret 24)" --arg hyobfs "$hy_obfs" --arg hyobfspw "$hy_obfs_pw" \
@@ -1765,7 +1995,8 @@ do_install() {
       --arg cfip "${CFIP:-cdns.doon.eu.org}" --arg cfport "${CFPORT:-443}" \
       --arg tok "${KEEP_TOKEN:-$(gen_secret 20)}" --arg ts "$(date '+%F %T')" \
       --arg keep "${KEEP_ENABLED:-reality,hy2,tuic,anytls}" \
-      '{version:$ver, installed_at:$ts, ip:$ip, isp:$isp, uuid:$uuid, cert_sha256:$csha,
+      '{version:$ver, installed_at:$ts, ip:$ip, ipv4:$ipv4, ipv6:$ipv6, ip_mode:$ip_mode,
+        isp:$isp, uuid:$uuid, cert_sha256:$csha,
         cfip:$cfip, cfport:$cfport,
         reality:{port:$b, sni:$sni, private_key:$rk, public_key:$rpub, short_id:$rsid},
         hy2:{port:($b+1), password:$hy, obfs:$hyobfs, obfs_password:$hyobfspw,
@@ -1819,6 +2050,8 @@ do_install() {
         sleep 1
         if [ "$(svc sb-sub status)" = running ]; then
             ok "订阅服务: $(sub_urls)"
+            local u6; u6=$(sub_urls_v6)
+            [ -n "$u6" ] && ok "订阅服务(IPv6): $u6"
         else
             warn "订阅服务未启动, 日志:"
             tail -5 "${LOG_DIR}/sb-sub.log" 2>/dev/null | sed 's/^/    /'
@@ -1903,9 +2136,11 @@ EOM
 }
 
 menu_sub() {
-    local c p
+    local c p u6
     clear; title "========== 订阅服务 =========="
     printf '  状态: %s\n  地址: %s\n' "$(svc sb-sub status)" "$(sub_urls)"
+    u6=$(sub_urls_v6)
+    [ -n "$u6" ] && printf '  IPv6: %s\n' "$u6"
     line
     cat <<'EOM'
   1) 重启订阅服务      2) 修改订阅端口
@@ -2054,6 +2289,86 @@ EOM
     done
 }
 
+menu_ip() {
+    local c nv4 nv6 nip mode_desc
+    while true; do
+        clear; title "========== IPv4 / IPv6 双栈设置 =========="
+        meta_ips
+        case "$META_IP_MODE" in
+            v4) mode_desc="仅 IPv4 (v4)" ;;
+            v6) mode_desc="仅 IPv6 (v6)" ;;
+            *)  mode_desc="双栈自动 (IPv4 + IPv6)" ;;
+        esac
+        printf '  IPv4 地址 : %s\n' "${META_V4:-未检测到}"
+        printf '  IPv6 地址 : %s\n' "${META_V6:-未检测到}"
+        printf '  当前模式  : %s\n' "$mode_desc"
+        line
+        cat <<'EOM'
+  1) 双栈模式 (有双栈则同时生成 IPv4 + IPv6 节点)
+  2) 仅 IPv4 节点
+  3) 仅 IPv6 节点
+  4) 重新自动检测公网 IPv4 / IPv6
+  5) 手动设置 IPv4 / IPv6 地址
+  0) 返回
+EOM
+        line
+        c=$(ask "选择" "")
+        case "$c" in
+            1)
+                nip=${META_V4:-${META_V6:-127.0.0.1}}
+                jq --arg ip "$nip" '.ip_mode="dual" | .ip=$ip' "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+                build_client_configs && ok "已切换为双栈模式 (请更新客户端订阅)" ;;
+            2)
+                if [ -z "$META_V4" ]; then
+                    err "当前未检测到 IPv4 地址, 可先选 4 重新检测或选 5 手动填写"
+                else
+                    jq --arg ip "$META_V4" '.ip_mode="v4" | .ip=$ip' "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+                    build_client_configs && ok "已切换为仅 IPv4 模式 (请更新客户端订阅)"
+                fi ;;
+            3)
+                if [ -z "$META_V6" ]; then
+                    err "当前未检测到 IPv6 地址, 可先选 4 重新检测或选 5 手动填写"
+                else
+                    jq --arg ip "$META_V6" '.ip_mode="v6" | .ip=$ip' "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+                    build_client_configs && ok "已切换为仅 IPv6 模式 (请更新客户端订阅)"
+                fi ;;
+            4)
+                info "正在检测公网 IPv4 / IPv6 ..."
+                nv4=$(get_public_ipv4 2>/dev/null || true)
+                nv6=$(get_public_ipv6 2>/dev/null || true)
+                if [ -z "$nv4" ] && [ -z "$nv6" ]; then
+                    err "未检测到公网 IPv4 或 IPv6"
+                else
+                    if [ "$META_IP_MODE" = "v6" ] && [ -n "$nv6" ]; then nip=$nv6
+                    elif [ -n "$nv4" ]; then nip=$nv4
+                    else nip=$nv6; fi
+                    jq --arg ip "$nip" --arg v4 "$nv4" --arg v6 "$nv6" \
+                        '.ip=$ip | .ipv4=$v4 | .ipv6=$v6' "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+                    build_client_configs
+                    ok "检测完成: IPv4=${nv4:-无}  IPv6=${nv6:-无} (订阅已更新)"
+                fi ;;
+            5)
+                nv4=$(ip_raw "$(ask "公网 IPv4 (输入 none 清空)" "${META_V4}")")
+                [ "$nv4" = "none" ] && nv4=""
+                nv6=$(ip_raw "$(ask "公网 IPv6 (输入 none 清空)" "${META_V6}")")
+                [ "$nv6" = "none" ] && nv6=""
+                if [ -z "$nv4" ] && [ -z "$nv6" ]; then
+                    err "IPv4 和 IPv6 不能同时为空"
+                else
+                    if [ "$META_IP_MODE" = "v6" ] && [ -n "$nv6" ]; then nip=$nv6
+                    elif [ -n "$nv4" ]; then nip=$nv4
+                    else nip=$nv6; fi
+                    jq --arg ip "$nip" --arg v4 "$nv4" --arg v6 "$nv6" \
+                        '.ip=$ip | .ipv4=$v4 | .ipv6=$v6' "$META" >"${META}.tmp" && mv "${META}.tmp" "$META"
+                    build_client_configs
+                    ok "地址已更新: IPv4=${nv4:-无}  IPv6=${nv6:-无} (请更新客户端订阅)"
+                fi ;;
+            0) return ;;
+        esac
+        ask "回车继续" "" >/dev/null
+    done
+}
+
 menu() {
     local c a
     while true; do
@@ -2077,7 +2392,8 @@ menu() {
   10) 查看日志
   11) 端口自检 (排查连不上)
   12) Hysteria2 端口跳跃 / 混淆 (抗 UDP QoS)
-  13) 卸载 sing-box
+  13) IPv4 / IPv6 双栈设置
+  14) 卸载 sing-box
    0) 退出
 EOM
         line
@@ -2101,7 +2417,8 @@ EOM
             10) show_log ;;
             11) check_ports_report "$(meta_get .reality.port)" "$(meta_get .sub.port)" ;;
             12) menu_hy2; continue ;;
-            13) do_uninstall; return ;;
+            13) menu_ip; continue ;;
+            14) do_uninstall; return ;;
             0) exit 0 ;;
             *) continue ;;
         esac
@@ -2124,6 +2441,8 @@ sing-box 一键脚本
 
 环境变量:
   PORT=起始端口        SNI=Reality伪装域名      UUID=指定UUID
+  IP_MODE=auto|dual|v4|v6  IP模式: auto/dual=双栈同时输出 v4=仅IPv4 v6=仅IPv6
+  IPV4=xx  IPV6=xx     手动指定公网 IPv4 / IPv6 地址
   ENABLE_ARGO=1        ARGO_DOMAIN=xx           ARGO_AUTH=token|json
   SUB_PORT=端口        DISABLE_SUB=1
   OPEN_PORTS=auto|1|0 防火墙放行: auto=有ufw/firewalld才动(默认) 1=强制 0=跳过
@@ -2135,6 +2454,7 @@ sing-box 一键脚本
 
 示例:
   PORT=22000 bash <(curl -Ls ${SB_RAW_URL})
+  PORT=22000 IP_MODE=v6 bash <(curl -Ls ${SB_RAW_URL})
   PORT=22000 HY2_HOP=30000-40000 bash <(curl -Ls ${SB_RAW_URL})
   PORT=22000 HY2_HOP=0 HY2_OBFS=0 bash <(curl -Ls ${SB_RAW_URL})
   PORT=22000 OPEN_PORTS=1 bash <(curl -Ls ${SB_RAW_URL})   # 无 ufw/firewalld 时也直插 iptables

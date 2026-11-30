@@ -60,6 +60,8 @@ sb -h               # 帮助
 | `PORT` | 随机 | 起始端口，连续占用 8 个（各协议 + 订阅 + Argo） |
 | `SNI` | `www.iij.ad.jp` | Reality 伪装目标站点 |
 | `UUID` | 随机 | 指定用户 UUID |
+| `IP_MODE` | `auto` | IP 输出模式：`auto`/`dual`=双栈机器同时输出 IPv4 + IPv6 节点；`v4`=仅 IPv4；`v6`=仅 IPv6 |
+| `IPV4` / `IPV6` | 自动检测 | 手动指定公网 IPv4 / IPv6 地址（适合 NAT 机器或自定义出口） |
 | `ENABLE_ARGO` | `0` | 设为 `1` 同时安装 VMess-WS-TLS(Argo) 节点 |
 | `ARGO_DOMAIN` | 空 | Argo 固定隧道域名，留空用临时隧道 |
 | `ARGO_AUTH` | 空 | 固定隧道 Token 或 credentials JSON |
@@ -78,6 +80,9 @@ sb -h               # 帮助
 ```bash
 # 指定端口段（防火墙有 ufw/firewalld 会自动放行）
 PORT=22000 bash <(curl -Ls .../sb.sh)
+
+# 仅输出 IPv6 节点（默认 auto 在双栈机器上同时生成 IPv4 + IPv6 节点，纯 IPv6 机器自动适配）
+PORT=22000 IP_MODE=v6 bash <(curl -Ls .../sb.sh)
 
 # 自定义 Hysteria2 端口跳跃段与间隔（默认已自动开启跳跃 + Salamander 混淆）
 PORT=22000 HY2_HOP=30000-40000 HY2_HOP_INTERVAL=20 bash <(curl -Ls .../sb.sh)
@@ -103,7 +108,8 @@ ENABLE_ARGO=1 ARGO_DOMAIN=node.example.com ARGO_AUTH=<token> PORT=22000 bash <(c
 - **端口独占检查**。脚本维护已占用端口表，新增协议不会抢走预留端口。
 - **重装幂等**。不带 `PORT` 重装时沿用原端口块、订阅端口、订阅 token 与已启用协议列表，客户端订阅不会失效。
 - **不做系统级破坏**。不修改任何防火墙的默认策略，不改 hosts，不装 nginx。只追加 ACCEPT 放行规则，不加任何拒绝规则、不删任何现有规则。
-- **放行覆盖四层防火墙**。ufw / firewalld / nftables 独立表 / iptables，均支持单端口与 UDP 端口段。尤其 nftables 的独立 `inet` 表（如第三方项目自建的 policy drop 表）用 `iptables -L` 完全看不到，是最容易被忽略的一层，脚本会解析 `nft -j list ruleset` 找出所有 `hook input + policy drop` 的链并插入规则，写完后回读验证，失败会明确报错而不是假报成功。
+- **放行覆盖四层防火墙**。ufw / firewalld / nftables 独立表 / iptables + ip6tables，均支持 IPv4/IPv6 单端口与 UDP 端口段。尤其 nftables 的独立 `inet` 表（如第三方项目自建的 policy drop 表）用 `iptables -L` 完全看不到，是最容易被忽略的一层，脚本会解析 `nft -j list ruleset` 找出所有 `hook input + policy drop` 的链并插入规则，写完后回读验证，失败会明确报错而不是假报成功。
+- **IPv4 / IPv6 双栈与纯 IPv6 支持**。sing-box 入站与内置订阅服务（`subsrv.py`）均默认监听 `::` 双栈（内核禁用 IPv6 时自动回退 `0.0.0.0`）；安装时自动探测公网 IPv4 与 IPv6，双栈 VPS 默认同时输出 IPv4 和 `-v6` 节点，纯 IPv6 VPS 自动按各客户端规范格式化（URI 自动加 `[...]`，Clash YAML 与 sing-box JSON 输出不带括号的纯 IPv6 地址），可在 `sb` 菜单第 13 项随时切换双栈 / 仅 IPv4 / 仅 IPv6。
 - **Hysteria2 端口跳跃与混淆开箱即用**。默认启用 Salamander 混淆（避免 QUIC 特征被 DPI/QoS 识别）和 UDP 端口跳跃（优先写入独立 `nftables` 表 `inet sb_hy2_hop`，兼容回退到 `iptables`/`ip6tables` 独立链 `SB_HY2_HOP`，不污染系统已有规则；systemd `ExecStartPre` / OpenRC `start_pre` 保证重启后自动恢复；在无 `CAP_NET_ADMIN` 的容器里自动回退为单端口模式）。v2ray URI（`obfs` + `mport`）、Clash/Mihomo（`ports` + `hop-interval` + `obfs`）、sing-box（`server_ports` + `hop_interval` + `obfs`）三端订阅同步输出，可在 `sb` 菜单第 12 项随时开关与调整。
 - **装完会自检端口**。光看进程在跑不代表外部能连，所以安装结束会逐端口检查监听/本机连通，并提示如何从外部验证。
 

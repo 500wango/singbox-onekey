@@ -9,14 +9,28 @@
   /<token>/singbox.json -> sing-box 客户端配置
 """
 import os
+import socket
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOKEN = sys.argv[1] if len(sys.argv) > 1 else ""
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8000
-BIND = sys.argv[3] if len(sys.argv) > 3 else "0.0.0.0"
+BIND = sys.argv[3] if len(sys.argv) > 3 else "::"
 # 第 4 个参数为订阅根目录, 缺省为脚本所在目录
 ROOT = sys.argv[4] if len(sys.argv) > 4 else os.path.dirname(os.path.abspath(__file__))
+
+
+class DualStackHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        # 仅在监听 :: 时关闭 IPV6_V6ONLY, 同时接管 IPv4 与 IPv6 连接
+        if self.server_address[0] in ("", "::"):
+            try:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except OSError:
+                pass
+        super().server_bind()
 
 
 def pick_by_ua(ua: str) -> str:
@@ -96,8 +110,21 @@ def main():
     if not TOKEN or not os.path.isdir(ROOT):
         print("usage: subsrv.py <token> <port> [bind] [root]", file=sys.stderr)
         return 2
-    httpd = ThreadingHTTPServer((BIND, PORT), Handler)
-    print("serving %s on %s:%d/%s/" % (os.path.join(ROOT, TOKEN), BIND, PORT, TOKEN), flush=True)
+    bind = BIND.strip("[]")
+    if ":" in bind:
+        try:
+            httpd = DualStackHTTPServer((bind, PORT), Handler)
+        except OSError:
+            # 内核禁用 IPv6 (ipv6.disable=1) 时自动回退到 IPv4
+            if bind == "::":
+                bind = "0.0.0.0"
+                httpd = ThreadingHTTPServer((bind, PORT), Handler)
+            else:
+                raise
+    else:
+        httpd = ThreadingHTTPServer((bind, PORT), Handler)
+    host_disp = f"[{bind}]" if ":" in bind else bind
+    print("serving %s on %s:%d/%s/" % (os.path.join(ROOT, TOKEN), host_disp, PORT, TOKEN), flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
