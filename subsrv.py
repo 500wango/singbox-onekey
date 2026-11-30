@@ -35,7 +35,7 @@ class DualStackHTTPServer(ThreadingHTTPServer):
 
 def pick_by_ua(ua: str) -> str:
     u = (ua or "").lower()
-    if any(k in u for k in ("clash", "mihomo", "stash", "verge")):
+    if any(k in u for k in ("clash", "mihomo", "stash", "verge", "flclash")):
         return "clash.yaml"
     if "sing-box" in u or "sfa" in u or "sfi" in u or "sfm" in u:
         return "singbox.json"
@@ -93,6 +93,8 @@ class Handler(BaseHTTPRequestHandler):
             ".json": "application/json; charset=utf-8",
             ".html": "text/html; charset=utf-8",
             ".txt": "text/plain; charset=utf-8",
+            ".png": "image/png",
+            ".svg": "image/svg+xml",
         }.get(os.path.splitext(target)[1], "text/plain; charset=utf-8")
 
         self.send_response(200)

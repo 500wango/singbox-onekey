@@ -1097,14 +1097,14 @@ EOF
 
 svc() {
     local n=$1 a=$2
-    if [ "$INIT" = systemd ]; then
+    if [ "${INIT:-nohup}" = systemd ]; then
         case $a in
             status) systemctl is-active "$n" >/dev/null 2>&1 && printf 'running' || printf 'stopped' ;;
             enable) systemctl enable --now "$n" >/dev/null 2>&1 ;;
             disable) systemctl disable --now "$n" >/dev/null 2>&1 ;;
             *) systemctl "$a" "$n" >/dev/null 2>&1 ;;
         esac
-    elif [ "$INIT" = openrc ]; then
+    elif [ "${INIT:-nohup}" = openrc ]; then
         case $a in
             status) rc-service "$n" status 2>/dev/null | grep -q started && printf 'running' || printf 'stopped' ;;
             enable) rc-update add "$n" default >/dev/null 2>&1; rc-service "$n" start >/dev/null 2>&1 ;;
@@ -1198,6 +1198,38 @@ sub_urls_v6() {
 }
 
 uri_encode() { jq -rn --arg v "$1" '$v|@uri'; }
+
+qr_compact_uri() { # 生成更紧凑的节点 URI 供二维码使用, 降低 QR 版本与密度以便手机直接扫码
+    local uri=$1 base tag short_tag cc suf
+    if [[ "$uri" == *"#"* ]]; then
+        base=${uri%%#*}
+        tag=${uri#*#}
+    else
+        base=$uri; tag=""
+    fi
+    # 精简过长的节点备注 (保留国家代码、-v6 标记与协议后缀)
+    if [ "${#tag}" -gt 16 ]; then
+        cc=${tag%%-*}
+        suf=$(printf '%s' "$tag" | sed -n 's/.*\(-v6-[a-z0-9]*\)$/\1/p')
+        [ -n "$suf" ] || suf=$(printf '%s' "$tag" | sed -n 's/.*\(-[a-z0-9]*\)$/\1/p')
+        short_tag="${cc:0:4}${suf}"
+        [ "${#short_tag}" -lt "${#tag}" ] && tag="$short_tag"
+    fi
+    case "$base" in
+        hysteria2://*)
+            base="hy2://${base#hysteria2://}"
+            base=$(printf '%s' "$base" | sed -E 's/[?&]pinSHA256=[^&]*//g; s/[?&]alpn=h3(&|$)/\1/g; s/\?&/?/; s/&&/\&/g; s/[?&]$//')
+            ;;
+        vless://*)
+            base=$(printf '%s' "$base" | sed -E 's/[?&]headerType=none(&|$)/\1/g; s/\?&/?/; s/&&/\&/g; s/[?&]$//')
+            ;;
+        tuic://*)
+            base=$(printf '%s' "$base" | sed -E 's/[?&]udp_relay_mode=native(&|$)/\1/g; s/\?&/?/; s/&&/\&/g; s/[?&]$//')
+            ;;
+    esac
+    if [ -n "$tag" ]; then printf '%s#%s' "$base" "$tag"
+    else printf '%s' "$base"; fi
+}
 
 build_client_configs() {
     [ -f "$META" ] || return 0
@@ -1500,19 +1532,55 @@ EOF
     if [ -n "$META_V4" ] && [ -n "$META_V6" ]; then
         ip_title="${META_V4} / ${META_V6}"
     fi
+
+    # 为聚合网页与本地目录生成紧凑小尺寸二维码 PNG (-s 4 -m 2 -l L)
+    local qr_cards="" sub_u
+    sub_u=$(sub_urls)
+    rm -rf "${d}/qr"
+    if need qrencode && [ -s "${d}/v2ray" ]; then
+        local qweb="${d}/qr" qdir="${WORK_DIR}/qrcode" qi=1 quri qcomp qname
+        mkdir -p "$qweb" "$qdir"; chmod 755 "$qweb" "$qdir"
+        rm -f "${qdir}"/node*.png "${qdir}/subscribe.png" 2>/dev/null || true
+        if [ -n "$sub_u" ]; then
+            qrencode -o "${qweb}/sub.png" -s 4 -m 2 -l L "${sub_u}auto" 2>/dev/null
+            cp -f "${qweb}/sub.png" "${qdir}/subscribe.png" 2>/dev/null || true
+            qr_cards+="<div class=\"card\"><img src=\"qr/sub.png\" alt=\"聚合订阅\"><div><b>聚合订阅 (全部节点)</b></div></div>"
+        fi
+        while IFS= read -r quri; do
+            [ -n "$quri" ] || continue
+            qname=${quri##*#}
+            qcomp=$(qr_compact_uri "$quri")
+            qrencode -o "${qweb}/node${qi}.png" -s 4 -m 2 -l L "$qcomp" 2>/dev/null
+            cp -f "${qweb}/node${qi}.png" "${qdir}/node${qi}.png" 2>/dev/null || true
+            qr_cards+="<div class=\"card\"><img src=\"qr/node${qi}.png\" alt=\"${qname}\"><div>${qname}</div></div>"
+            qi=$((qi+1))
+        done < "${d}/v2ray"
+    fi
+
     cat >"${d}/index.html" <<EOF
 <!doctype html><html><head><meta charset="utf-8"><title>$(meta_get .isp) sing-box</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<style>body{font:15px/1.8 -apple-system,"Segoe UI",Roboto,sans-serif;max-width:760px;margin:28px auto;padding:0 18px;color:#111}
-h2{font-size:19px}a{display:block;padding:10px 0;color:#0a58ca;text-decoration:none;border-bottom:1px solid #eee}
+<style>body{font:15px/1.7 -apple-system,"Segoe UI",Roboto,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;color:#111}
+h2{font-size:18px;margin:22px 0 10px}.row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid #eee}
+.row a{color:#0a58ca;text-decoration:none;word-break:break-all}.btn{padding:4px 10px;border:1px solid #d0d7de;border-radius:6px;background:#f6f8fa;cursor:pointer;font-size:13px;white-space:nowrap}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:14px;margin-top:10px}
+.card{border:1px solid #e5e7eb;border-radius:10px;padding:12px;text-align:center;font-size:12px;word-break:break-all}
+.card img{width:156px;height:156px;image-rendering:pixelated;display:block;margin:0 auto 8px}
 pre{background:#f6f8fa;padding:12px;border-radius:8px;overflow:auto;font-size:12px;line-height:1.6}</style>
 </head><body>
 <h2>$(meta_get .isp) &middot; ${ip_title}</h2>
-<a href="sub">v2rayN / NekoBox / Shadowrocket / Loon (base64)</a>
-<a href="clash.yaml">Clash.Meta / Mihomo (yaml)</a>
-<a href="singbox.json">sing-box 客户端 (json)</a>
-<a href="plain.txt">明文节点列表</a>
-<h2 style="margin-top:28px">节点</h2><pre>$(sed 's/&/\&amp;/g;s/</\&lt;/g' "${d}/v2ray")</pre>
+<div class="row"><a href="auto">通用聚合订阅 (自动识别客户端)</a><button class="btn" onclick="cp('auto',this)">复制链接</button></div>
+<div class="row"><a href="sub">v2rayN / NekoBox / Shadowrocket / Loon (base64)</a><button class="btn" onclick="cp('sub',this)">复制链接</button></div>
+<div class="row"><a href="clash.yaml">Clash.Meta / Mihomo / Stash (yaml)</a><button class="btn" onclick="cp('clash.yaml',this)">复制链接</button></div>
+<div class="row"><a href="singbox.json">sing-box 客户端 (json)</a><button class="btn" onclick="cp('singbox.json',this)">复制链接</button></div>
+<div class="row"><a href="plain.txt">明文节点列表 (plain.txt)</a><button class="btn" onclick="cp('plain.txt',this)">复制链接</button></div>
+$([ -n "$qr_cards" ] && printf '<h2>扫码导入</h2><div class="grid">%s</div>' "$qr_cards")
+<h2>节点明文 <button class="btn" onclick="cpText(this)">复制全部</button></h2>
+<pre id="nodes">$(sed 's/&/\&amp;/g;s/</\&lt;/g' "${d}/v2ray")</pre>
+<script>
+function cp(rel,btn){var u=new URL(rel,location.href).href;navigator.clipboard.writeText(u).then(function(){var t=btn.textContent;btn.textContent='已复制';setTimeout(function(){btn.textContent=t},1200)})}
+function cpText(btn){navigator.clipboard.writeText(document.getElementById('nodes').textContent.trim()).then(function(){var t=btn.textContent;btn.textContent='已复制';setTimeout(function(){btn.textContent=t},1200)})}
+</script>
 </body></html>
 EOF
     chmod -R a+rX "$SUB_DIR" 2>/dev/null
@@ -1521,9 +1589,11 @@ EOF
 # ------------------------------ 信息展示 ------------------------------
 show_info() {
     [ -f "$META" ] || { err "尚未安装, 请先安装 (sb -i)"; return 1; }
-    local d u6; d=$(sub_dir_of)
+    local d u u6; d=$(sub_dir_of)
     build_client_configs >/dev/null 2>&1
     meta_ips
+    u=$(sub_urls)
+    u6=$(sub_urls_v6)
     line
     title "  sing-box  $(meta_get .version)   状态: $(svc sing-box status)"
     line
@@ -1536,9 +1606,6 @@ show_info() {
         printf '  IP   : %s  (%s)\n' "${META_V4:-$(meta_get .ip)}" "$(meta_get .isp)"
     fi
     printf '  配置 : %s\n' "$CONF"
-    printf '  订阅 : %s\n' "$(sub_urls)"
-    u6=$(sub_urls_v6)
-    [ -n "$u6" ] && printf '  订阅6: %s\n' "$u6"
     if proto_on hy2; then
         local hy_obfs hy_hs hy_he hy_hi hy_hp hop_desc
         hy_obfs=$(meta_get .hy2.obfs); hy_hp=$(meta_get .hy2.port)
@@ -1550,30 +1617,42 @@ show_info() {
         fi
         printf '  Hy2  : 混淆=%s   端口跳跃=%s\n' "${hy_obfs:-未开启}" "$hop_desc"
     fi
+    if [ -n "$u" ]; then
+        line
+        title "  聚合分享链接 (导入客户端即可同步全部节点)"
+        printf '  通用聚合(自动识别) : %sauto\n' "$u"
+        printf '  v2ray/小火箭/Neko : %ssub\n' "$u"
+        printf '  Clash / Mihomo    : %sclash.yaml\n' "$u"
+        printf '  sing-box 客户端   : %ssingbox.json\n' "$u"
+        printf '  聚合网页(含二维码) : %s\n' "$u"
+        if [ -n "$u6" ]; then
+            printf '  IPv6 通用聚合     : %sauto\n' "$u6"
+            printf '  IPv6 聚合网页     : %s\n' "$u6"
+        fi
+    fi
     line
+    title "  单节点分享链接"
     sed 's/^/  /' "${d}/v2ray" 2>/dev/null
     line
-    # 逐个节点生成二维码: 客户端扫 vless:// 才是"添加节点", 扫订阅 URL 行为不一致
+    # 先输出最紧凑的聚合订阅二维码 (约 31x15, 一次扫码导入全部节点)
+    if [ -n "$u" ] && need qrencode; then
+        printf '\n  %s[聚合订阅二维码]%s (客户端选"添加订阅", 一次导入全部节点)\n' "$C_Y" "$C_N"
+        qrencode -t ANSIUTF8 -l L -m 1 "${u}auto" 2>/dev/null
+    fi
+    # 逐个节点输出精简紧凑版二维码 (使用 qr_compact_uri 压小 QR 尺寸便于直接扫码)
     if need qrencode && [ -s "${d}/v2ray" ]; then
-        local i=1 uri name qdir="${WORK_DIR}/qrcode"
-        mkdir -p "$qdir"; chmod 755 "$qdir"
+        local i=1 uri quri name qdir="${WORK_DIR}/qrcode"
         while IFS= read -r uri; do
             [ -n "$uri" ] || continue
             name=${uri##*#}
-            printf '\n  %s[%d] %s%s\n' "$C_P" "$i" "$(printf '%s' "$name" | sed 's/-[a-z0-9]*$//')" "$C_N"
-            # 终端扫码对字体/行高敏感, 同时落一个 PNG 到磁盘更可靠
-            qrencode -o "${qdir}/node${i}.png" -s 8 -m 2 "$uri" 2>/dev/null
-            qrencode -t ANSIUTF8 -m 1 "$uri" 2>/dev/null
+            quri=$(qr_compact_uri "$uri")
+            printf '\n  %s[%d] %s%s\n' "$C_P" "$i" "$name" "$C_N"
+            qrencode -t ANSIUTF8 -l L -m 1 "$quri" 2>/dev/null
             i=$((i+1))
         done < "${d}/v2ray"
         printf '\n'
-        ok "二维码 PNG 已保存: ${qdir}/node*.png (终端扫不出时用手机扫这个文件)"
-    fi
-    # 订阅二维码单独给, 明确标注用途
-    if [ -n "$(sub_urls)" ] && need qrencode; then
-        printf '\n  %s订阅二维码%s (客户端里选"添加订阅", 不是"添加节点")\n' "$C_Y" "$C_N"
-        qrencode -o "${WORK_DIR}/qrcode/subscribe.png" -s 8 -m 2 "$(sub_urls)sub" 2>/dev/null
-        qrencode -t ANSIUTF8 -m 1 "$(sub_urls)sub" 2>/dev/null
+        ok "高清小尺寸二维码 PNG 已保存: ${qdir}/subscribe.png 与 ${qdir}/node*.png"
+        [ -n "$u" ] && info "若终端字体导致扫码困难, 推荐直接浏览器打开聚合网页扫码: ${u}"
     fi
     warn "Hy2/TUIC/AnyTLS/Trojan 使用自签证书, 客户端需开启 '跳过证书验证'"
 }
@@ -2465,7 +2544,7 @@ EOF
 main() {
     case "${1:-}" in
         -i|--install)   require_root; do_install ;;
-        -c|--check)     show_info ;;
+        -c|--check)     detect_os; show_info ;;
         -p|--ports)     detect_os; check_ports_report "$(meta_get .reality.port)" "$(meta_get .sub.port)" ;;
         -r|--restart)   require_root; sync_hy2_hop >/dev/null 2>&1 || true; reload_service ;;
         -v|--version)   [ -x "$BIN" ] && "$BIN" version || err "未安装" ;;

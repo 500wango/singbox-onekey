@@ -164,13 +164,38 @@ build_client_configs
 assert_ok "legacy v6 URI" grep -q '@\[2001:db8::99\]:22000' "${D}/v2ray"
 assert_eq "legacy v6 singbox server bare" "$(jq -r '.outbounds[]|select(.tag=="proxy-reality")|.server' "${D}/singbox.json")" "2001:db8::99"
 
-echo "== 6. subsrv.py 双栈监听实测 (IPv4 + IPv6) =="
+echo "== 6. 聚合分享链接与紧凑二维码校验 =="
+write_ip_meta "1.2.3.4" "1.2.3.4" "2001:db8::1" "auto"
+build_client_configs
+hy2_full=$(grep '^hysteria2://' "${D}/v2ray" | head -1)
+hy2_compact=$(qr_compact_uri "$hy2_full")
+assert_ok "qr_compact_uri shortens hy2 scheme" grep -q '^hy2://' <<<"$hy2_compact"
+assert_fail "qr_compact_uri removes pinSHA256" grep -q 'pinSHA256=' <<<"$hy2_compact"
+assert_ok "qr_compact_uri keeps obfs & mport" grep -q 'obfs=salamander&obfs-password=obpw&mport=30000-35000' <<<"$hy2_compact"
+assert_ok "qr_compact_uri significantly shorter" bash -c "[ ${#hy2_compact} -lt $(( ${#hy2_full} - 10 )) ]"
+info_out=$(show_info)
+assert_ok "show_info prints aggregated /auto link" grep -q 'http://1\.2\.3\.4:22006/tok123456/auto' <<<"$info_out"
+assert_ok "show_info prints aggregated /sub link"  grep -q 'http://1\.2\.3\.4:22006/tok123456/sub' <<<"$info_out"
+assert_ok "show_info prints aggregated /clash.yaml" grep -q 'http://1\.2\.3\.4:22006/tok123456/clash\.yaml' <<<"$info_out"
+assert_ok "show_info prints aggregated /singbox.json" grep -q 'http://1\.2\.3\.4:22006/tok123456/singbox\.json' <<<"$info_out"
+assert_ok "show_info prints IPv6 aggregated /auto" grep -q 'http://\[2001:db8::1\]:22006/tok123456/auto' <<<"$info_out"
+assert_ok "show_info preserves full node label"    grep -q '\[1\] US-Test-reality' <<<"$info_out"
+assert_ok "index.html has auto link"               grep -q 'href="auto"' "${D}/index.html"
+
+echo "== 7. subsrv.py 双栈监听实测 (IPv4 + IPv6 + QR PNG) =="
 PORT_TEST=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 python3 "${REPO_ROOT}/subsrv.py" tok123456 "$PORT_TEST" "::" "$SUB_DIR" >"${TMP_DIR}/subsrv.log" 2>&1 &
 SRV_PID=$!
 sleep 1
 code4=$(curl -4 -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT_TEST}/tok123456/sub" || echo 000)
 assert_eq "subsrv IPv4 GET /sub -> 200" "$code4" "200"
+code_auto=$(curl -4 -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT_TEST}/tok123456/auto" || echo 000)
+assert_eq "subsrv IPv4 GET /auto -> 200" "$code_auto" "200"
+if need qrencode; then
+    png_ct=$(curl -4 -s -o /dev/null -w '%{http_code}|%{content_type}' "http://127.0.0.1:${PORT_TEST}/tok123456/qr/sub.png" || echo "000|")
+    assert_eq "subsrv serves qr/sub.png as image/png" "$png_ct" "200|image/png"
+    assert_ok "index.html embeds qr/sub.png" grep -q 'qr/sub\.png' "${D}/index.html"
+fi
 if python3 -c 'import socket; s=socket.socket(socket.AF_INET6, socket.SOCK_STREAM); s.close()' 2>/dev/null && \
    ip -6 addr show dev lo 2>/dev/null | grep -q '::1'; then
     code6=$(curl -6 -g -s -o /dev/null -w '%{http_code}' "http://[::1]:${PORT_TEST}/tok123456/sub" || echo 000)
